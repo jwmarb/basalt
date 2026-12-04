@@ -48,3 +48,8 @@ The split path at top-k 8 is the engine's `qwen4exp.attention.indexer.top_k = 8`
   `per_layer_token_embd.weight` Q8_0 `[128, 160003584]` 20.3 GiB; `dense` 772 MiB Q6_K; `vision/mmproj` 861 MiB (`qwen3vl_merger`);
   `mtp/experts` 216 MiB Q2_0; `tokenizer/chat_template.jinja` 11,373 B; 902 tensors.
 - Not checked: quality-suite parity against transformers -- the release has no reference run.
+- Suite state with CUDA on (`cmake --build build -j8`, `ctest -j8`): 250 of 259 pass. The 9 failures are GPU parity gates
+  (`gdn_head_split_parity`, `gdn_chunk_parity`, `native_grouped_parity_glue`, `mid_chain_parity`, `qsa_seg_parity`,
+  `prefill_fused_moe_test`, `prefill_mmq_kq_test`, `prefill_hc_up_mix_test`, `prefill_fp4_test`); the one inspected prints
+  in-tolerance numbers and exits on a gate it never names. They are not this release's diff -- the commit that added its support
+  (`e8b94147`) touches no file under `src/`.
