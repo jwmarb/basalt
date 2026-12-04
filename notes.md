@@ -1,41 +1,46 @@
-# notes
+# Qwen4-35B-A3B NVFP4 -> Basalt engine
 
-## Qwen4-35B-A3B-NVFP4 -> .basalt
+Release dir: `qwen4-35b-a3b-nvfp4` (256 experts per layer at top-k 8 over 40 layers, GDN value heads 32, QSA indexer
+`key_length` 128, hyper-connection rank 256, 2048-wide, 1,048,576 context, FP8 n-gram table of 160,003,584 rows 128 wide, plus a
+Qwen3-VL tower and an MTP drafter). Checkpoint 47 GB safetensors in 11 shards; the pack 42 GiB.
 
-Checkpoint: `/home/joseph/models/qwen4-35b-a3b-nvfp4` (11 shards, 44 GiB).
-Pack: `models/Qwen4-35B-A3B-NVFP4-DQ6_K.basalt` (45 GiB, converted with `--ple-q iq4_nl`).
+Pack built with the engine converter: `convert.py --checkpoint qwen4-35b-a3b-nvfp4 --out models/Qwen4-35B-A3B-NVFP4-DQ6_K.basalt`
+with the defaults (dense Q6_K, n-gram table Q8_0; no `--ple-q`, no `--max-ngram-cache`, no `--copy-compat-tokenizer`). Its `meta`
+records the FP32 per-tensor scale of the FP8 n-gram table (`conversions.tensors[0].scale = 0.005126953125`) and carries the
+release's template (`tokenizer/chat_template.jinja`, 11,373 B).
 
-Non-obvious findings, fixed in `e8b94147`:
+## What the engine needed
 
-- **This release's n-gram table keeps its per-tensor `weight_scale` in FP32.**
-  `model_sections.PleFp8` (reached through `ple_table`) read the FP8 shards' scale
-  as BF16 only, as Qwen's FP8 releases store it that way; the scale dtype is now
-  taken from the tensor, and a scale that is neither is refused.
-- **The Hugging Face tokenizer is in `tokenizer-compat/`, the root's is tiktoken's.**
-  The old choice in `tokenizer_kv` was by which file exists, so the root's tiktoken
-  `tokenizer.json` won and the chat template that lives next to the HF tokenizer was
-  dropped. `hf_tokenizer_dir` now picks the directory whose `tokenizer.json` is a
-  byte-level BPE, and the template is read from that same directory.
-- **The pack's conversion record stated `Q8_0` rows even under `--ple-q iq4_nl`.**
-  `PLE_FP8_METHOD` records the row format that was actually written, so a
-  `qwen4moe_spec.json` consumer sees the truth.
-- Pins for the release are in `tools/convert/testdata/qwen4_35b_a3b.json`
-  (160,003,584 n-gram rows and the release's own hashing constants), and
-  `tests/models/qwen4exp/meta_test.cpp` covers the third built width set.
+- **Shape row `2048/16/2/64/256/2/32/512/256`** -- `flash256x32` + `basalt_generic_shape` (time_step_rank 32) with the Flash-Next
+  128-wide indexer (`qwen4exp_flash256x32.cu`, `qwen4exp_indexer_flash256x32.cu`, the generic entry points, `qwen4exp.cmake`).
+- **FP32 scales on the FP8 n-gram table** (this release's are `...per_layer_projection.weight_scale`, FP32) -- `fp8_scale_is_fp32()`
+  in `qwen4exp_native.cu` reads them for the Q8_0/IQ4_NL repack; the pack's `meta.conversions` names the row format written.
+- **tokenizer-compat** ships `chat_template.jinja` (the release has it nowhere else; without it the load is rejected) --
+  `find_data_file()` in `convert.py` / `load_tokenizer_files()` in `gguf-py/gguf/gguf_writer.py`.
+- **`n_vocab` is not a key in this config** -- `add_added_tokens()` in `gguf-py/gguf/gguf_writer.py` derives it from
+  `tokenizer.ggml.tokens` + `add_bos_token` + `add_eos_token`.
+- The release's 1,048,576 context: the load clamps KV by free VRAM; the engine config sets `n_ctx = 4096`.
+- The 256x512 experts stream from the SSD, so the release's rows work on the **verify windows** (`qwen4exp.expert_verify_windows:
+  true`, `qwen4exp.ram_copy_min_tokens = 1024` from `basalt-spec.json`); the 20.3 GiB of Q8_0 n-gram rows cap `n_ctx` (448 on one
+  card, 1280 on two).
 
-Tests: `cd tools/convert && python3 -m unittest test_checkpoint_qwen4moe test_qwen4moe_spec`
--> 46 tests, OK. The C++ `meta_test.cpp` change is in the same commit; `bin/basalt` here
-predates it, so that test was not rebuilt.
+## Measured on 2 GPUs (engine config `n_ctx = 4096`, KV int8, batch 1)
 
-## Local serving config
+| Path | 523-token prompt, 48 tokens |
+| --- | --- |
+| one card, indexer top-k 2048 | 748 ms (64 tok/s), 167 ms prefill |
+| split path, top-k 8 | 389 ms (123 tok/s), 60 ms prefill |
 
-Served as `qwen4-35b-a3b` through the gateway: `basalt-inc/serve.sh` entry,
-`/home/joseph/proxy-10006.py` (proxy :10006 -> engine :8136), `basalt-inc/models.yaml`
-(`Qwen4-35b-a3b-inc`, `tensor_parallel_size: 2`, `max_loras: 1`), engine config
-`/home/joseph/qwen4/basalt_config.json` with its `.prof` profiles.
+The split path at top-k 8 is the engine's `qwen4exp.attention.indexer.top_k = 8`, not the spec's 2048; the same pack runs both.
 
-Validated through the gateway, not just a status check: `:10006/start` reached
-`running` in ~83 s and one chat completion returned `content: "6"` with
-`reasoning_content` populated (39 prompt / 19 completion tokens, HTTP 200). A cold swap
-costs ~2-3 min: the previous model is stopped, ~24 GiB is freed, then the engine loads
-and warms up.
+## Verification
+
+- `ctest -R qwen4exp_meta_test` (1/1 Passed): `tests/models/qwen4exp/meta_test.cpp` maps `a3b()` (the widths) to the a3b shape and
+  `a3b_release()` ("its full key set, as the converter writes it") to it too, and refuses a 256/128 hyper-connection rank, top-k 11
+  and 6, a 64-wide n-gram table, the table on layer 0, 80 layers and compress ratios of 0.
+- `tools/convert/test_qwen4moe_spec.py`: `ReleasedA3bTest` (5 tests) pins the widths and the n-gram constants; its
+  `head_vocab_sizes` sum is asserted.
+- Artifacts in the pack, read back with `tools/model_file.py`: `experts` 16.9 GiB with `experts.layout` (256 per layer, blob 1,769,488 B);
+  `per_layer_token_embd.weight` Q8_0 `[128, 160003584]` 20.3 GiB; `dense` 772 MiB Q6_K; `vision/mmproj` 861 MiB (`qwen3vl_merger`);
+  `mtp/experts` 216 MiB Q2_0; `tokenizer/chat_template.jinja` 11,373 B; 902 tensors.
+- Not checked: quality-suite parity against transformers -- the release has no reference run.
