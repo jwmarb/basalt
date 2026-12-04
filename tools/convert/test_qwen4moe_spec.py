@@ -128,5 +128,47 @@ class DenseTest(unittest.TestCase):
         self.assertIn("qwen4exp.expert_count", s.meta())
 
 
+class ReleasedA3bTest(unittest.TestCase):
+    """The config of a released Qwen4-35B-A3B NVFP4 checkpoint (RadixArk/Qwen4-35B-A3B-NVFP4, stored as
+    testdata/qwen4_35b_a3b.json): the spec reproduces its widths, its n-gram table's size and its hashing constants,
+    which are the numbers the pack's metadata and the engine's PLE reader run on."""
+
+    HEAD_VOCAB = [10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189,
+                  10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339]
+
+    def setUp(self):
+        cfg = json.loads((Path(__file__).resolve().parent / "testdata" / "qwen4_35b_a3b.json").read_text())
+        self.cfg, self.s = cfg, Q.Spec.from_text_config(cfg["text_config"])
+
+    def test_the_shape_is_the_third_built_one(self):
+        s = self.s
+        self.assertEqual((s.hidden, s.layers, s.heads, s.kv_heads, s.head_dim), (2048, 40, 16, 2, 256))
+        self.assertEqual((s.rope_dim, s.rope_theta, s.mrope_section, s.mrope_interleaved), (64, 1e7, (11, 11, 10), True))
+        self.assertEqual((s.gdn_k_heads, s.gdn_v_heads, s.gdn_v_dim, s.gdn_conv), (16, 32, 128, 4))
+        self.assertEqual((s.idx_heads, s.idx_kv_heads, s.idx_dim, s.idx_ratio, s.idx_budget, s.idx_blocks),
+                         (4, 1, 128, 4, 2048, 512))
+        self.assertEqual((s.hc, s.hc_lowrank, s.moe_ff, s.shared_ff, s.experts, s.used), (4, 256, 512, 512, 256, 8))
+        self.assertEqual((s.norm_topk, s.gate_act, s.context, s.vocab, s.eos_token_id),
+                         (True, "sigmoid", 1048576, 248320, 248044))
+        self.assertEqual(s.kinds[3], Q.QSA)                       # the release names it "full_attention"
+        self.assertEqual(s.meta()["qwen4exp.embedding_length_per_layer_input"], 128)
+
+    def test_the_n_gram_table_and_its_constants_are_the_release_ones(self):
+        s = self.s
+        self.assertEqual((s.ple_layers, s.ple_embed, s.ple_ngram, s.ple_heads_per_ngram, s.ple_heads, s.ple_head_dim),
+                         ((1,), 2048, 3, 8, 16, 128))
+        # the checkpoint's layer_multipliers, ngram_heads_vocab_sizes and ngram_heads_offsets tensors
+        self.assertEqual(s.ple_multipliers(0), [23703573157769, 20109073645365, 8052911324071])
+        self.assertEqual(s.ple_head_vocab(0), (self.HEAD_VOCAB,
+                                               [sum(self.HEAD_VOCAB[:i]) for i in range(len(self.HEAD_VOCAB))]))
+        # the release stores 128 shards of [1250028, 128] FP8 codes, one FP32 scale for the table
+        self.assertEqual((s.ple_parts, s.ple_rows(0), s.ple_rows(0) // s.ple_parts), (128, 160003584, 1250028))
+
+    def test_the_config_carries_the_sections_the_pack_takes(self):
+        self.assertEqual(self.cfg["image_token_id"], 248056)
+        self.assertEqual(self.cfg["vision_config"]["model_type"], "qwen4_moe_vision")
+        self.assertEqual(self.cfg["vision_config"]["out_hidden_size"], self.s.hidden)
+
+
 if __name__ == "__main__":
     unittest.main()

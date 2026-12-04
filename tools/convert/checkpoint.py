@@ -763,6 +763,19 @@ def f32(v) -> float:
     return float(np.float32(v))
 
 
+def hf_tokenizer_dir(d: pathlib.Path) -> pathlib.Path:
+    """The directory that holds the Hugging Face tokenizer.json: the one whose file is a byte-level BPE. A Qwen4
+    release keeps it in tokenizer-compat/ (the root's tokenizer.json is tiktoken's), and a download tool may leave a
+    stub of a few bytes in the root's place, so the choice is made by content, not by a file existing.
+    The root answers when neither is a BPE tokenizer, which keeps the errors naming the root's file."""
+    for cand in (d, d / "tokenizer-compat"):
+        try:
+            if json.loads((cand / "tokenizer.json").read_text(encoding="utf-8")).get("model", {}).get("type") == "BPE":
+                return cand
+        except (OSError, ValueError):
+            continue
+    return d
+
 def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_HF_SPLIT,
                  n_vocab: int | None = None) -> dict:
     """The tokenizer as GGUF metadata (llama.cpp's gpt2 conversion): ids without a token become `[PADn]` (unused),
@@ -770,9 +783,12 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
     `pre_name` is the pre-tokenizer the engine runs, `split` the one regex the checkpoint's tokenizer.json must carry
     for it; `n_vocab` the ids kept (default the config's vocab_size)."""
     d = ck.dir
-    # Qwen4 checkpoints may keep the Hugging Face tokenizer.json in tokenizer-compat/ (the root one is tiktoken's)
-    td = d if (d / "tokenizer.json").is_file() or not (d / "tokenizer-compat" / "tokenizer.json").is_file() else d / "tokenizer-compat"
-    tj = json.loads((td / "tokenizer.json").read_text(encoding="utf-8"))
+    # Qwen4 checkpoints keep the Hugging Face tokenizer (and its chat template) in tokenizer-compat/
+    td = hf_tokenizer_dir(d)
+    try:
+        tj = json.loads((td / "tokenizer.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise S.ConvertError(f"{td / 'tokenizer.json'}: not a Hugging Face tokenizer.json ({e})") from None
     tcfg_path = td / "tokenizer_config.json" if (td / "tokenizer_config.json").is_file() else d / "tokenizer_config.json"
     tcfg = json.loads(tcfg_path.read_text(encoding="utf-8"))
     model = tj.get("model", {})
@@ -824,7 +840,9 @@ def tokenizer_kv(ck: Checkpoint, pre_name: str = "qwen35", split: str = QWEN35_H
         if v is not None:
             kv[f"tokenizer.ggml.{k}_token_id"] = int(v)
     kv["tokenizer.ggml.add_bos_token"] = bool(tcfg.get("add_bos_token", False))
-    tpl = d / "chat_template.jinja"
+    tpl = td / "chat_template.jinja"      # the template travels with the tokenizer it is rendered by
+    if not tpl.is_file():
+        tpl = d / "chat_template.jinja"
     template = tpl.read_text(encoding="utf-8") if tpl.is_file() else tcfg.get("chat_template")
     if template:
         kv["tokenizer.chat_template"] = template
@@ -987,9 +1005,10 @@ class _PleView:
 
 
 def ple_table(ck: Checkpoint, dim: int, quant: str = "q8_0", layer: int | None = None):
-    """The n-gram table's reader (of PLE layer `layer`, when the checkpoint has several): NVFP4 shards with one FP32 weight_scale_2 (PleNvfp4), FP8 shards with one BF16
-    weight_scale (model_sections.PleFp8, given the files that hold them; a release that consolidated its files may
-    spread them over several), or BF16 / F32 shards (PleFloat). `dim` is one n-gram head's width (Spec.ple_head_dim)."""
+    """The n-gram table's reader (of PLE layer `layer`, when the checkpoint has several): NVFP4 shards with one FP32
+    weight_scale_2 (PleNvfp4), FP8 shards with one BF16 or FP32 weight_scale (model_sections.PleFp8, given the files
+    that hold them; a release that consolidated its files may spread them over several), or BF16 / F32 shards
+    (PleFloat). `dim` is one n-gram head's width (Spec.ple_head_dim)."""
     if layer is not None:
         ck = _PleView(ck, layer)
         if ck.t and any("ngram_embedding.weight_scale" in k and not k.endswith("weight_scale_2") for k in ck.t) \
