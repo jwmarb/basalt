@@ -41,8 +41,8 @@ defines it; upstream ships no Q6_K, so the suffix is a build parameter, not a re
 | | 2 cards, `--gpu-mode split` | 1 card |
 | --- | --- | --- |
 | experts | 16.9 GiB in the two cards' VRAM (8.45 each), 2.99 GiB VRAM left | 0 in VRAM, streamed from RAM; 690 MiB left |
-| prefill 231 tokens | 247.6 ms (933 tok/s) | 468.8 ms (493 tok/s) |
-| decode 32 tokens | 306.2 ms -- 104 tok/s | 535.9 ms -- 60 tok/s |
+| prefill 231 tokens | 247.6-249.8 ms (925-933 tok/s) | 468.8 ms (493 tok/s) |
+| decode 32 tokens | 306.2-318.4 ms (100-104 tok/s), two runs | 535.9 ms -- 60 tok/s |
 | MTP drafts accepted | 12 of 21, 17 of 30, 8 of 9 | 8 of 11, 30 of 30, 5 of 6 |
 | output | continues the prompt (`-35B-A3B-N`, spelling the name) | coherent, different first tokens |
 

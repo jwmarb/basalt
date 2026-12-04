@@ -72,8 +72,8 @@ The release converts to a 42 GiB pack: 16.9 GiB of NVFP4 routed experts (`expert
 
 Checked on it, on two RTX 5060 Ti (16 GB each) at 4,096 cells and KV int8: the widths above are pinned in
 `tools/convert/testdata/qwen4_35b_a3b.json` and asserted by `ReleasedA3bTest`; the shape is a row of `qwen4exp_meta_test`; the
-split path holds all 16.9 GiB of experts in the two cards' VRAM, prefills 231 tokens in 248 ms and decodes 32 tokens in 306 ms
-(104 tok/s, the drafter accepting 12 of 21 drafts), where one card streams the experts from RAM and takes 536 ms (60 tok/s).
+split path holds all 16.9 GiB of experts in the two cards' VRAM, prefills 231 tokens in 248 ms and decodes 32 tokens in
+306-318 ms (100-104 tok/s, the drafter accepting 12 of 21 and 12 of 23 drafts), where one card streams the experts from RAM and takes 536 ms (60 tok/s).
 `--gpu-mode split` needs the engine's expert profile, `data/profiles/qwen4exp-40x256.prof`. Its `meta` records the FP32
 per-tensor scale of the release's FP8 n-gram table (`conversions.tensors[0].scale`), and it carries the template
 tokenizer-compat ships (`tokenizer/chat_template.jinja`, 11,373 B): the release ships it nowhere else, so a pack built
