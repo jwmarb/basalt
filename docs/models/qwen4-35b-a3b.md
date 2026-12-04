@@ -49,6 +49,10 @@ frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's
   ones a conversation uses. On an RTX 5060 Ti alone (`"gpu": "1"`), 13.7 GiB on the card and 6.0 GiB of experts in RAM
   (17.5 GB page-locked), the expert cache hits 99.5% of routed experts; drafting, images, video, tools and parallel slots
   all run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
+- **Two 16 GB cards:** `--gpu-mode split` with the shipped profile holds every expert in the two cards' VRAM (8.45 GiB
+  each), and at `--kv int8` and 4,096 cells the primary card keeps 2.9 GiB free. Measured at 180 W, `--spec 4`, one request
+  at a time: 231-token prefill in 246 ms, 32 tokens in 304 ms (105 tok/s), where one card streams them from RAM and takes
+  536 ms for the same 32. Split needs the expert profile; without one it refuses the start and says so.
 - **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv int8` (recommended) or fp16.
 - **Slots:** up to 64 requests run at once with no setting, each slot's cells and recurrent state from the KV pool
   ([running](../running.md#concurrent-requests); `--max-running` caps them).
