@@ -38,8 +38,12 @@ The split path at top-k 8 is the engine's `qwen4exp.attention.indexer.top_k = 8`
 - `ctest -R qwen4exp_meta_test` (1/1 Passed): `tests/models/qwen4exp/meta_test.cpp` maps `a3b()` (the widths) to the a3b shape and
   `a3b_release()` ("its full key set, as the converter writes it") to it too, and refuses a 256/128 hyper-connection rank, top-k 11
   and 6, a 64-wide n-gram table, the table on layer 0, 80 layers and compress ratios of 0.
-- `tools/convert/test_qwen4moe_spec.py`: `ReleasedA3bTest` (5 tests) pins the widths and the n-gram constants; its
-  `head_vocab_sizes` sum is asserted.
+- `tools/convert/test_checkpoint_qwen4moe.py` (31 tests OK): the FP8 n-gram scales (`test_fp8_shards_with_a_bf16_scale`,
+  `test_fp8_shards_with_an_fp32_scale`, `test_iq4_nl_rows_and_the_conversion_record`, `test_a_scale_of_another_form_is_refused`),
+  tokenizer-compat (`test_compat_tokenizer_and_template_are_read`, `test_a_root_template_never_overrides_the_compat_tokenizer`,
+  `test_a_stub_tokenizer_is_named_as_the_problem`) and the release's pack (`test_the_geometry_is_the_built_a3b_shape`,
+  `test_the_three_sections_of_the_release_are_in_the_pack`). `tools/convert/test_qwen4moe_spec.py` (15 OK) pins the widths and the
+  n-gram constants in `ReleasedA3bTest`; the tokenizer-side fixes are covered by `tools/test_tokenizer.py`.
 - Artifacts in the pack, read back with `tools/model_file.py`: `experts` 16.9 GiB with `experts.layout` (256 per layer, blob 1,769,488 B);
   `per_layer_token_embd.weight` Q8_0 `[128, 160003584]` 20.3 GiB; `dense` 772 MiB Q6_K; `vision/mmproj` 861 MiB (`qwen3vl_merger`);
   `mtp/experts` 216 MiB Q2_0; `tokenizer/chat_template.jinja` 11,373 B; 902 tensors.
