@@ -70,10 +70,12 @@ The release converts to a 42 GiB pack: 16.9 GiB of NVFP4 routed experts (`expert
 (`per_layer_token_embd.weight`, 20.3 GiB), 1.1 GiB of Q6_K dense tensors, the Qwen3-VL tower (`vision/mmproj`, 861 MiB, with
 `vision/text_vocab`) and the Q2_0 drafter (`mtp/dense`, `mtp/experts`).
 
-Checked on it: the widths above are pinned in `tools/convert/testdata/qwen4_35b_a3b.json` and asserted by `ReleasedA3bTest`; the
-shape is a row of `qwen4exp_meta_test`; the pack loads and generates on two GPUs -- 48 tokens from a 523-token prompt in 748 ms
-(64 tok/s, 167 ms prefill) on one card, in 389 ms (123 tok/s, 60 ms prefill) on the split path at top-k 8, KV int8. Its `meta`
-records the FP32 per-tensor scale of the release's FP8 n-gram table (`conversions.tensors[0].scale`), and it carries the template
+Checked on it, on two RTX 5060 Ti (16 GB each) at 4,096 cells and KV int8: the widths above are pinned in
+`tools/convert/testdata/qwen4_35b_a3b.json` and asserted by `ReleasedA3bTest`; the shape is a row of `qwen4exp_meta_test`; the
+split path holds all 16.9 GiB of experts in the two cards' VRAM, prefills 231 tokens in 248 ms and decodes 32 tokens in 306 ms
+(104 tok/s, the drafter accepting 12 of 21 drafts), where one card streams the experts from RAM and takes 536 ms (60 tok/s).
+`--gpu-mode split` needs the engine's expert profile, `data/profiles/qwen4exp-40x256.prof`. Its `meta` records the FP32
+per-tensor scale of the release's FP8 n-gram table (`conversions.tensors[0].scale`), and it carries the template
 tokenizer-compat ships (`tokenizer/chat_template.jinja`, 11,373 B): the release ships it nowhere else, so a pack built
 without that fix has no template and the engine refuses the load.
 
