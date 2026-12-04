@@ -516,7 +516,7 @@ class Fp8PleTableTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             spec, _ = build(d, table="fp8-f16")
-            with self.assertRaisesRegex(S.ConvertError, "BF16 or FP32"):
+            with self.assertRaisesRegex(S.ConvertError, "BF16 or F32"):
                 C.ple_table(C.Checkpoint(d), spec.ple_head_dim)
 
 class CompatTokenizerTest(unittest.TestCase):

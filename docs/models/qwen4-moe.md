@@ -3,10 +3,8 @@
 Qwen4-MoE is Hugging Face transformers' `qwen4_moe`: the Qwen4-Exp architecture (Gated DeltaNet and QSA layers, hyper-connections,
 per-layer n-gram embeddings, routed experts and a shared one) with the QSA indexer on and widths of its own. It is the
 architecture [Flash-Next](qwen38-flash-next.md) runs, so a Qwen4-MoE pack is a `qwen4exp` pack and builds with
-`-DBASALT_MODELS=qwen4exp`. The **Qwen4-35B-A3B** shape is checked against the published
-[RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) release (see *The NVFP4 release's pack*),
-whose config keys are pinned in `tools/convert/testdata/qwen4_35b_a3b.json`. Parity of the numbers against transformers is
-checked on small randomly initialized models.
+`-DBASALT_MODELS=qwen4exp`. The released checkpoint, Qwen4-35B-A3B, has its own [page](qwen4-35b-a3b.md) with its
+quality and speed; the other widths below were checked against transformers on small randomly initialized models.
 
 ## Pack
 
@@ -39,7 +37,7 @@ and refuses any other, naming the built ones. The kernels that hold those widths
 the active one, so Flash-Next runs the code it always ran. The layer count, the expert count and the indexer's budget come from the
 pack, as do the top-k (1 to 10) and the hash constants of the n-gram embedding.
 
-| | Flash-Next | Qwen4-MoE (transformers defaults) | Qwen4-35B-A3B (NVFP4 release) |
+| | Flash-Next | Qwen4-MoE (transformers defaults) | [Qwen4-35B-A3B](qwen4-35b-a3b.md) |
 | --- | --- | --- | --- |
 | Width, heads | 2560, 24 | 2048, 16 | 2048, 16 |
 | GDN value heads | 48 | 32 | 32 |
@@ -51,32 +49,13 @@ pack, as do the top-k (1 to 10) and the hash constants of the n-gram embedding.
 | Router top-k normalization | yes | `norm_topk_prob` | yes; read from the pack |
 | PLE | the second layer, 160-wide rows | none by default; 128-wide rows on the second layer | the second layer, 128-wide rows |
 
-The Qwen4-35B-A3B row is that release's own config, read off the checkpoint: 40 layers, 256 experts per layer at top-k 8, a
-1,048,576 context, the n-gram table on the second layer; its indexer kernels are Flash-Next's 128-wide ones and its attention
+The Qwen4-35B-A3B row is the released checkpoint's config; its indexer kernels are Flash-Next's 128-wide ones and its attention
 kernels Qwen4-MoE's 16-head ones. The routers have warp kernels for 512 or 256 experts and 10 or 8 picks, a generic kernel for any other.
-The 2048-wide shapes run on the generic window path: the fused hyper-connection read, the mid chain and the other Flash-Next-only fast
-paths stay off for them. The drafter runs at their widths (its fused read stays Flash-Next's).
+The 2048-wide shapes read their hyper-connections with the `hc8` kernels (int8 copies, two launches a read); the fused read, the mid
+chain and the other Flash-Next-only fast paths stay off for them. The drafter runs at their widths (its fused read stays Flash-Next's).
 
 ## Parity
 
 Parity is measured with the [quality suite](../precision/quality-suite.md): a reference file of top-K log-probabilities from
 transformers over random token streams, scored with `basalt-bench --quality`. The reference model is built from the pack's own
 dequantized weights, so what is left is the engine's arithmetic. The tiny models have a few layers and experts, at each shape's widths.
-
-## The NVFP4 release's pack
-
-The release converts to a 42 GiB pack: 16.9 GiB of NVFP4 routed experts (`experts` and its `experts.layout`, 256 per layer over
-40 layers, each blob ending in the FP32 `{s_gate, s_up, s_down}` scales), a Q8_0 n-gram table of 128 x 160,003,584 rows
-(`per_layer_token_embd.weight`, 20.3 GiB), 1.1 GiB of Q6_K dense tensors, the Qwen3-VL tower (`vision/mmproj`, 861 MiB, with
-`vision/text_vocab`) and the Q2_0 drafter (`mtp/dense`, `mtp/experts`).
-
-Checked on it, on two RTX 5060 Ti (16 GB each) at 4,096 cells and KV int8: the widths above are pinned in
-`tools/convert/testdata/qwen4_35b_a3b.json` and asserted by `ReleasedA3bTest`; the shape is a row of `qwen4exp_meta_test`; the
-split path holds all 16.9 GiB of experts in the two cards' VRAM, prefills 231 tokens in 248 ms and decodes 32 tokens in
-306-318 ms (100-104 tok/s, the drafter accepting 12 of 21 and 12 of 23 drafts), where one card streams the experts from RAM and takes 536 ms (60 tok/s).
-`--gpu-mode split` needs the engine's expert profile, `data/profiles/qwen4exp-40x256.prof`. Its `meta` records the FP32
-per-tensor scale of the release's FP8 n-gram table (`conversions.tensors[0].scale`), and it carries the template
-tokenizer-compat ships (`tokenizer/chat_template.jinja`, 11,373 B): the release ships it nowhere else, so a pack built
-without that fix has no template and the engine refuses the load.
-
-Not checked: quality-suite parity of these numbers against transformers, which has no reference run for a release it never shipped.
