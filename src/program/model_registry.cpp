@@ -28,6 +28,7 @@ bool shape_matches(int64_t want, const core::Json& kv, const std::string& key) {
 // A tensor type name as the format is written: NVFP4_PLANES is NVFP4 in planes, F8_E4M3 is FP8, EXL3_2_5 is EXL3 at 2.5 bits.
 std::string format_label(const std::string& type) {
     if (type == "NVFP4_PLANES") return "NVFP4";
+    if (type == "FRACQ4") return "INT4";
     if (type == "F8_E4M3" || type == "F8_E4M3_RAW") return "FP8";
     if (type.rfind("EXL3_", 0) == 0) {
         std::string bits = type.substr(5);

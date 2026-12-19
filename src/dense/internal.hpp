@@ -34,6 +34,7 @@ constexpr int kAttnSplits = 3;    // key splits the prompt attention may use: th
 constexpr int kTypeF8 = 44;       // F8_E4M3 projections (Linear::type)
 constexpr int kTypeQ8P = 108;     // Q8_0 in planes (window_gemm Format::Q8), made at load for the decode window
 constexpr int kTypeNvfp4Planes = 45;   // NVFP4_PLANES matrices (Linear::type, nvfp4_planes.hpp)
+constexpr int kTypeFracq4 = 47;       // FRACQ4 matrices (Linear::type, fracq4.hpp)
 
 /// The priority of every stream a decode window runs on: the lowest. A prompt chunk read beside windows (pre_stream, the
 /// greatest) takes the card first, so a newcomer's prompt reads about as fast as alone; the windows run in what it leaves,
@@ -130,6 +131,7 @@ struct MoeScratch {
 struct ChunkScratch {
     float *x = nullptr, *xn = nullptr, *tmp = nullptr;
     void* xq = nullptr;                           // MMQ activations
+    const float* frac_act = nullptr;              // FP32 activations for FRACQ4 products
     float *qkv = nullptr, *z = nullptr, *gate = nullptr, *beta = nullptr, *ab = nullptr;
     float *y = nullptr, *yn = nullptr;
     void* work = nullptr;
@@ -238,6 +240,9 @@ public:
     /// Its memory goes back.
     void vision_detach();
 };
+
+// Whether direct launches are required (an explicit option or FRACQ4's stream-ordered scratch).
+bool capture_disabled(const Model& m);
 
 struct SessionState;
 struct PeerStateDeleter {

@@ -92,6 +92,32 @@ int main() {
         }
         report("rms_norm_rows", got, want, 1e-4);
     }
+    {   // logit_transform: the target head's multiplier and optional soft cap, in place
+        const int N = 257;
+        const float scale = 0.19611613513818404f, cap = 20.0f;
+        std::mt19937 local(991);
+        std::normal_distribution<float> local_nd(0.f, 4.f);
+        const auto local_rand = [&] {
+            std::vector<float> v(N);
+            for (auto& x : v) x = local_nd(local);
+            return v;
+        };
+        auto x = local_rand();
+        float* dx = up(x);
+        basalt::kernels::logit_transform(dx, N, scale, cap, S);
+        auto y = down(dx, N);
+        std::vector<double> want(N);
+        for (int i = 0; i < N; ++i) want[(size_t) i] = cap * std::tanh((double) x[(size_t) i] * scale / cap);
+        report("logit_transform", y, want, 1e-4);
+        auto z = local_rand();
+        float* dz = up(z);
+        basalt::kernels::logit_transform(dz, N, scale, 0.0f, S);
+        auto yz = down(dz, N);
+        for (int i = 0; i < N; ++i) want[(size_t) i] = (double) z[(size_t) i] * scale;
+        report("logit_transform scale", yz, want, 1e-4);
+        cudaFree(dx);
+        cudaFree(dz);
+    }
     {   // swiglu_scaled with NVFP4 tensor scales
         auto g = randn((size_t) T * FF, 3.f), u = randn((size_t) T * FF, 3.f);
         std::vector<float> sg = {0.37f}, su = {1.9f};

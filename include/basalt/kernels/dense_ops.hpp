@@ -26,6 +26,8 @@ void to_f32(const uint16_t* x, float* y, int64_t n, void* stream);
 void rms_norm_rows(const uint16_t* x, const float* w, float* out, int64_t rows, int64_t cols, float eps, void* stream);
 /// y[i] *= scale  (n values).
 void scale_values(float* y, const float* scale, int64_t n, void* stream);
+/// x[i] = cap > 0 ? cap * tanh(x[i] * scale / cap) : x[i] * scale (n values).
+void logit_transform(float* x, int64_t n, float scale, float cap, void* stream);
 /// h[i] = silu(g[i] * sg) * (u[i] * su)  (n values; g, u and h may each have their own row stride: rows x width).
 void swiglu_scaled(const float* g, const float* u, const float* sg, const float* su, float* h, int64_t rows,
                    int64_t width, int64_t ld_gu, void* stream);

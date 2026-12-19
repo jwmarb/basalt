@@ -2700,6 +2700,9 @@ endif()
 add_library(fracq4_kernels STATIC src/kernels/cuda/fracq4.cu)
 target_include_directories(fracq4_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(fracq4_kernels PUBLIC ${_gpu_runtime_target})
+if(TARGET dense)
+  target_link_libraries(dense PUBLIC fracq4_kernels)
+endif()
 if(BUILD_TESTING)
   # the three products against a double-precision dequantize-then-dot reference, batch and row-tiling independence,
   # and the model shapes' microbenchmark; exit 77 without an sm_86 Ampere device

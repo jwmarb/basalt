@@ -101,6 +101,12 @@ int main() {
         mx.type = 39;
         mx.offset = 0;
         check(basalt::tensor_payload_bytes(mx) == 8 * 17, "tensor_payload_bytes computes MXFP4 byte size");
+        check(std::strcmp(basalt::ggml_type_name(47), "FRACQ4") == 0, "ggml_type_name(47) is FRACQ4");
+        check(basalt::block_geometry(47, be, bb) && be == 256 && bb == 132, "block_geometry(FRACQ4) is 256 elems / 132 bytes");
+        basalt::TensorInfo fq;
+        fq.shape = {512, 2};
+        fq.type = 47;
+        check(basalt::tensor_payload_bytes(fq) == 4 * 132, "tensor_payload_bytes computes FRACQ4 byte size");
     }
     {
         // Signed MetaValue::num() and large string array (>64 entries skipped without allocating)

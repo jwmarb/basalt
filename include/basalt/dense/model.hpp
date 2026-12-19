@@ -53,6 +53,8 @@ struct Layer {
     Mixer kind = Mixer::Gdn;
     const float* attn_norm = nullptr;   ///< the mixer's input norm, offset folded (1 + w)
     const float* ffn_norm = nullptr;    ///< the FFN's
+    const float *attn_post_norm = nullptr, *ffn_post_norm = nullptr;   ///< optional post-projection norms (offset folded)
+    int rope_rot = -1;                 ///< per-layer rotary width; -1 uses Geometry::layer_rope_rot or Geometry::rope.rot
     // gated delta-net: value heads in the order where value head h meets key head h % k_heads
     Linear qkv, z, out;
     const uint16_t* w_ab = nullptr;     ///< bf16 [2 v_heads][n_embd]: the alpha rows, then the beta rows
@@ -104,9 +106,11 @@ struct Geometry {
     int moe_experts = 0, moe_used = 0, moe_ff = 0;   ///< routed experts a layer holds, those a token uses, their width (0: dense FFN)
     int n_head = 0, n_kv = 0, head_dim = 0;
     kernels::RopeSpec rope;
+    std::vector<int> layer_rope_rot;   ///< optional per-layer rotary widths; empty uses Geometry::rope.rot
     int gdn_state = 0, gdn_k_heads = 0, gdn_v_heads = 0, gdn_conv = 0;
     kernels::GdnGate gdn_gate = kernels::GdnGate::Silu;
     float eps = 1e-6f;
+    float post_eps = 0.0f;             ///< epsilon for the optional post-projection norms
     std::vector<Mixer> kinds;
     int64_t context_length = 0;          ///< the longest context the model supports
     int gdn_layers() const;
@@ -122,6 +126,7 @@ struct Weights {
     const uint16_t* embd = nullptr;     ///< bf16 [n_vocab][n_embd], device-visible (may be mapped host memory)
     const float* out_norm = nullptr;
     Linear head;
+    float logit_scale = 1.0f, logit_softcap = 0.0f;   ///< target head's output multiplier and optional tanh soft cap
     Mtp mtp;
     BlockDrafter dflash;
 };
@@ -135,6 +140,7 @@ struct Options {
     int spec = 0;                       ///< rows a decode window may hold (0 or 1: one)
     bool draft = false;                 ///< run the pack's drafter
     Drafter drafter = Drafter::None;    ///< which one
+    bool no_graph = false;              ///< run directly: kernels may allocate stream-ordered scratch during capture
     uint64_t host_embedding_bytes = 0;  ///< the token embedding the adapter keeps in page-locked RAM (a row lookup per token)
     uint64_t gpu_weight_bytes = 0;      ///< the weights the adapter put on the main card (its "GiB on the GPU" load figure, no KV cache)
     bool vision = false;                ///< requests may carry images

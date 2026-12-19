@@ -104,6 +104,16 @@ __global__ void scale_values_kernel(float* __restrict__ y, const float* __restri
     if (i < n) y[i] *= *scale;
 }
 
+__global__ void logit_transform_kernel(float* x, int64_t n, float scale, float cap) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float v = x[i] * scale;
+        x[i] = cap > 0.0f ? cap * tanhf(v / cap) : v;
+    }
+}
+
 __global__ void swiglu_scaled_kernel(const float* g, const float* u, const float* __restrict__ sg,
                                      const float* __restrict__ su, float* h, int64_t rows, int64_t width, int64_t ld) {
     pdl_launch_dependents();
@@ -1090,6 +1100,12 @@ void scale_values(float* y, const float* scale, int64_t n, void* stream) {
     check("scale_values");
 }
 
+void logit_transform(float* x, int64_t n, float scale, float cap, void* stream) {
+    if (n <= 0) return;
+    launch_pdl(logit_transform_kernel, blocks_for(n), dim3(256), 0, (cudaStream_t) stream, x, n, scale, cap);
+    check("logit_transform");
+}
+
 void swiglu_scaled(const float* g, const float* u, const float* sg, const float* su, float* h, int64_t rows,
                    int64_t width, int64_t ld_gu, void* stream) {
     if (rows <= 0) return;
@@ -1204,6 +1220,7 @@ namespace {
 // ext_factor; cos and sin times mscale.
 RopeSpec rope_tables(const RopeSpec& rope) {
     RopeSpec r = rope;
+    if (rope.rot == 0) return r;   // no rotary pairs, and no frequency table to build
     const RopeScaling& sc = rope.scaling;
     if (sc.type == RopeScalingType::None) {
         for (int i = 0; i < rope.rot / 2; ++i) r.inv_freq[i] = (float) std::pow((double) rope.theta, -2.0 * (double) i / (double) rope.rot);
@@ -1227,7 +1244,7 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd, bool gated,
                      int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv) {
     if (T <= 0) return;
-    if (rope.rot <= 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
+    if (rope.rot < 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
         basalt::log::error("basalt", "attn_qk_prepare: a rotary width of %d in %d-wide heads", rope.rot, hd);
         std::exit(1);
     }
@@ -1248,7 +1265,7 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
 void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                               float eps, const RopeSpec& rope, const int32_t* pos, int rows, int n_head, int n_kv,
                               float* q_out, const AttnBatchMeta* meta, const AttnSegKv* kv, int kv_stride, void* stream) {
-    if (rows <= 0 || !meta || !kv || kv_stride < 1 || rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
+    if (rows <= 0 || !meta || !kv || kv_stride < 1 || rope.rot < 0 || rope.rot > 256 || rope.rot % 2) {
         basalt::log::error("basalt", "attn_qk_prepare_segs_dev: invalid arguments");
         std::exit(1);
     }
@@ -1264,7 +1281,7 @@ void attn_qk_prepare_segs_dev(const float* q_full, const float* k, const float* 
 void attn_qk_prepare_segs(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                           float eps, const RopeSpec& rope, const int32_t* pos, int n_head, int n_kv, float* q_out,
                           const PrepSegs& segs, void* stream, int hd, bool gated, int64_t cap) {
-    if (segs.n < 1 || segs.n > kWindowSegsMax || segs.row0[segs.n] <= 0 || rope.rot <= 0 || rope.rot > hd || rope.rot % 2 ||
+    if (segs.n < 1 || segs.n > kWindowSegsMax || segs.row0[segs.n] <= 0 || rope.rot < 0 || rope.rot > hd || rope.rot % 2 ||
         (hd != 128 && hd != 256)) {
         basalt::log::error("basalt", "attn_qk_prepare_segs: invalid arguments");
         std::exit(1);
@@ -1287,7 +1304,7 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
                           float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
                           int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv) {
     if (T <= 0) return;
-    if (rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
+    if (rope.rot < 0 || rope.rot > 256 || rope.rot % 2) {
         basalt::log::error("basalt", "attn_qk_prepare_bf16: a rotary width of %d", rope.rot);
         std::exit(1);
     }

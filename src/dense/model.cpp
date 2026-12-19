@@ -59,13 +59,43 @@ void* Arena::take_bytes(size_t n) {
 int Geometry::gdn_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Gdn); }
 int Geometry::attn_layers() const { return (int) std::count(kinds.begin(), kinds.end(), Mixer::Attention); }
 
+// FRACQ4 reads FP32 activations and allocates stream-ordered scratch, so it cannot run in a captured graph.
+bool capture_disabled(const Model& m) {
+    if (m.o.no_graph) return true;
+    const auto frac = [](const Linear& l) { return l.type == kTypeFracq4; };
+    const auto layer_frac = [&](const Layer& L) {
+        for (const Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down})
+            if (frac(*l)) return true;
+        return false;
+    };
+    if (frac(m.w.head)) return true;
+    for (const Layer& L : m.w.layers)
+        if (layer_frac(L)) return true;
+    if (frac(m.w.mtp.fc) || layer_frac(m.w.mtp.layer)) return true;
+    for (const Linear& l : m.w.dflash.fc)
+        if (frac(l)) return true;
+    for (const BlockDrafter::Layer& D : m.w.dflash.layers) {
+        for (const Linear* l : {&D.q, &D.k, &D.v, &D.o, &D.gate, &D.up, &D.down, &D.conv_a, &D.conv_f})
+            if (frac(*l)) return true;
+    }
+    return false;
+}
+
 std::string Geometry::check() const {
     if ((int) kinds.size() != n_layers || n_layers <= 0) return "the layer kinds do not cover the layers";
     if (n_embd % 256 || n_ff % 256) return "widths must be whole 256-value blocks";
     if (attn_layers() > 0) {
         if (head_dim != 256) return "attention heads must be 256 wide";
         if (n_kv <= 0 || n_head % n_kv || n_head / n_kv > kernels::kGqaMaxGroup) return "attention head grouping not supported";
-        if (rope.rot <= 0 || rope.rot > head_dim || rope.rot % 2 || rope.rot / 2 > 64) return "rotary width not supported";
+        const auto rotary_ok = [&](int rot) {
+            return rot >= 0 && rot <= head_dim && rot % 2 == 0 && rot / 2 <= 64;
+        };
+        if (!rotary_ok(rope.rot)) return "rotary width not supported";
+        if (!layer_rope_rot.empty()) {
+            if ((int) layer_rope_rot.size() != n_layers) return "per-layer rotary widths do not cover the layers";
+            for (int rot : layer_rope_rot)
+                if (!rotary_ok(rot)) return "per-layer rotary width not supported";
+        }
     }
     if (moe_experts > 0 && (moe_used <= 0 || moe_used > moe_experts || moe_used > 16 || moe_experts > 512 || moe_ff % 64 || n_embd % 64))
         return "routed experts: used 1-16 of at most 512, widths in 64-value blocks";
@@ -243,7 +273,7 @@ bool decode_drafter(Model& m, std::string& err) {
     for (BlockDrafter::Layer& D : bd.layers) {
         for (Linear* l : {&D.gate, &D.up, &D.down, &D.q, &D.o}) ok = ok && to_fp4(*l);
         for (Linear* l : {&D.conv_a, &D.conv_f}) ok = ok && in_place(*l);
-        if (kernels::nvfp4p::fits(D.k.rows, D.k.cols) && kernels::nvfp4p::fits(D.v.rows, D.v.cols)) {
+        if (q8(D.k) && q8(D.v) && kernels::nvfp4p::fits(D.k.rows, D.k.cols) && kernels::nvfp4p::fits(D.v.rows, D.v.cols)) {
             // k and v as NVFP4 copies (prompt chunks read their blocks), so q, k and v stay one call
             for (Linear* l : {&D.k, &D.v}) {
                 void* p = nullptr;
@@ -629,7 +659,7 @@ bool Model::ready_products(std::string& err) {
         for (const Linear* l : {&Lp->qkv, &Lp->z, &Lp->out, &Lp->q, &Lp->k, &Lp->v, &Lp->o, &Lp->gate, &Lp->up, &Lp->down})
             if (l->w) ls.push_back(l);
     for (const Linear* l : ls) {
-        if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes) continue;   // the window gemm's, not MMQ's
+        if (l->type == kTypeF8 || l->type == kTypeNvfp4Planes || l->type == kTypeFracq4) continue;   // their own products, not MMQ's
         if (!prefill::mmq::fits(l->type, l->rows)) {
             err = o.arch + ": the products have no tile for a " + std::to_string(l->rows) + "-row matrix";
             return false;

@@ -270,6 +270,59 @@ int main(int argc, char** argv) {
                     eq.abs, eq.rel, ek.abs, ek.rel);
         if (eq.abs > 1e-3 || ek.rel > 2e-3) ++fails;
     }
+    {   // attn_qk_prepare with rot = 0: normalization only, and positions do not rotate
+        const int T = 2;
+        std::mt19937 local(23);
+        std::normal_distribution<float> local_nd(0.f, 1.f);
+        const auto random = [&](size_t n) {
+            std::vector<float> v(n);
+            for (auto& x : v) x = local_nd(local);
+            return v;
+        };
+        auto qf = random((size_t) T * NH * 2 * HD), k = random((size_t) T * NKV * HD), v = random(k.size());
+        std::vector<float> qn(HD, 1.f), kn(HD, 1.f);
+        std::vector<int32_t> pos(T * 3);
+        for (int t = 0; t < T; ++t)
+            for (int a = 0; a < 3; ++a) pos[(size_t) t * 3 + a] = 100 + t * 7 + a;
+        basalt::kernels::RopeSpec rope;
+        rope.rot = 0;
+        rope.theta = 1e7f;
+        float *d_qf = dev<float>(qf.size()), *d_k = dev<float>(k.size()), *d_v = dev<float>(v.size()),
+              *d_qn = dev<float>(HD), *d_kn = dev<float>(HD), *d_qo = dev<float>((size_t) T * NH * HD);
+        int32_t* d_pos = dev<int32_t>(pos.size());
+        uint16_t *d_kc = dev<uint16_t>(k.size()), *d_vc = dev<uint16_t>(v.size());
+        ck(cudaMemcpy(d_qf, qf.data(), qf.size() * 4, cudaMemcpyHostToDevice), "copy");
+        ck(cudaMemcpy(d_k, k.data(), k.size() * 4, cudaMemcpyHostToDevice), "copy");
+        ck(cudaMemcpy(d_v, v.data(), v.size() * 4, cudaMemcpyHostToDevice), "copy");
+        ck(cudaMemcpy(d_qn, qn.data(), HD * 4, cudaMemcpyHostToDevice), "copy");
+        ck(cudaMemcpy(d_kn, kn.data(), HD * 4, cudaMemcpyHostToDevice), "copy");
+        ck(cudaMemcpy(d_pos, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice), "copy");
+        basalt::kernels::attn_qk_prepare(d_qf, d_k, d_v, d_qn, d_kn, 1e-6f, rope, d_pos, T, NH, NKV, d_qo, d_kc, d_vc, 0, nullptr);
+        std::vector<float> qo((size_t) T * NH * HD);
+        std::vector<uint16_t> kc(k.size());
+        ck(cudaMemcpy(qo.data(), d_qo, qo.size() * 4, cudaMemcpyDeviceToHost), "copy");
+        ck(cudaMemcpy(kc.data(), d_kc, kc.size() * 2, cudaMemcpyDeviceToHost), "copy");
+        Err eq, ek;
+        for (int t = 0; t < T; ++t)
+            for (int j = 0; j < NH + NKV; ++j) {
+                const bool isq = j < NH;
+                const float* x = isq ? &qf[((size_t) t * NH + j) * 2 * HD] : &k[((size_t) t * NKV + (j - NH)) * HD];
+                const float* w = isq ? qn.data() : kn.data();
+                double ss = 0;
+                for (int i = 0; i < HD; ++i) ss += (double) x[i] * x[i];
+                const double inv = 1.0 / std::sqrt(ss / HD + 1e-6);
+                for (int i = 0; i < HD; ++i) {
+                    const double want = x[i] * inv * w[i];
+                    if (isq) eq.add(qo[((size_t) t * NH + j) * HD + i], want);
+                    else ek.add(h2f(kc[((size_t) t * NKV + (j - NH)) * HD + i]), want);
+                }
+            }
+        std::printf("attn_qk_prepare (NoPE): q max abs %.3g rel %.3g; k (fp16 cache) max abs %.3g rel %.3g\n", eq.abs, eq.rel,
+                    ek.abs, ek.rel);
+        if (eq.abs > 1e-3 || ek.rel > 2e-3) ++fails;
+        cudaFree(d_qf); cudaFree(d_k); cudaFree(d_v); cudaFree(d_qn); cudaFree(d_kn); cudaFree(d_qo);
+        cudaFree(d_pos); cudaFree(d_kc); cudaFree(d_vc);
+    }
 
     // ---- attn_qk_prepare into an NVFP4 cache: the queries and keys turned by the Hadamard transform, the keys' and values'
     // codes and scales by the write rule; the BF16 form writes the same cells bit for bit

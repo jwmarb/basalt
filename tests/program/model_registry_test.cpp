@@ -117,6 +117,8 @@ int main(int argc, char** argv) {
           "NVFP4_PLANES dense is NVFP4, full precision tensors do not vote");
     check(identify("gemma4", "gemma4", 48, 3840, -1, "", "{\"a\":{\"type\":\"F8_E4M3\",\"bytes\":900},\"b\":{\"type\":\"F32\",\"bytes\":50}}").quant == "FP8", "F8_E4M3 is FP8");
     check(identify("gemma4", "gemma4", 48, 3840, -1, "", "{\"a\":{\"type\":\"MXFP8\",\"bytes\":900}}").quant == "MXFP8", "MXFP8");
+    check(identify("qwen35", "qwen35", 64, 5120, -1, "", "{\"a\":{\"type\":\"FRACQ4\",\"bytes\":900}}").quant == "INT4",
+          "FRACQ4 dense is INT4");
     check(identify("gemma4", "gemma4", 48, 3840, -1, "", "{\"a\":{\"type\":\"BF16\",\"bytes\":900},\"b\":{\"type\":\"F32\",\"bytes\":50}}").quant == "BF16", "an unquantized pack is BF16");
     check(std::string(kUnknownLabel) == "Unknown", "the unknown label is capitalised");
     return failures != 0;
