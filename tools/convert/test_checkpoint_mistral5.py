@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import multiprocessing
 import pathlib
 import shutil
 import struct
@@ -26,6 +27,7 @@ import checkpoint_experts as E  # noqa: E402
 import checkpoint_mistral5 as M  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import ModelFile  # noqa: E402
+import verify_mistral5 as V  # noqa: E402
 from test_checkpoint import needs_regex  # noqa: E402
 
 N_BYTE_TOKENS, N_MERGED = 256, 6
@@ -109,6 +111,72 @@ def forward_nvfp4(codes: np.ndarray, scales: np.ndarray):
     sub = exact & (k < -6)
     sc[sub] = (1 << (k[sub] + 9)).astype(np.uint8)
     return codes.copy(), np.repeat(sc, 2, axis=1), scale2, k
+
+
+def _ck_array(ck, name):
+    _, _, dt, shape, _ = ck.t[name]
+    raw = ck.raw(name)
+    dtd = {"BF16": "<u2", "F32": "<f4", "U8": np.uint8}[dt]
+    return np.frombuffer(raw, dtype=dtd).reshape(shape).copy()
+
+
+def make_nvfp4_checkpoint(src: pathlib.Path, dest: pathlib.Path) -> None:
+    """A synthetic primitive-ai NVFP4 W4A16 checkpoint from make_release's MXFP4 release: every expert matrix's
+    MXFP4 scales go through forward_nvfp4 (weight_scale -> F8_E4M3 [rows, cols/16], weight_scale_2 F32 [1]); every
+    other tensor is copied byte for byte and params.json gets the forward transform's quantization fields."""
+    ck = M.Checkpoint(src)
+    g = M.Geometry(ck.params)
+    prefixes = [f"layers.{i}." for i in g.moe] + (["mtp_layers.0."] if g.mtp else [])
+    tensors = {}
+    consumed = set()
+    for p in prefixes:
+        for e in range(g.n_expert):
+            for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
+                base = f"{p}experts.{e}.{role}"
+                codes = _ck_array(ck, base + ".weight")
+                scales = _ck_array(ck, base + ".weight_scale")
+                codes_f, scales4, scale2, _ = forward_nvfp4(codes, scales)
+                consumed.update((base + ".weight", base + ".weight_scale"))
+                tensors[base + ".weight"] = ("U8", codes_f.reshape(codes.shape))
+                tensors[base + ".weight_scale"] = ("F8_E4M3", scales4.reshape(rows, cols // 16))
+                tensors[base + ".weight_scale_2"] = ("F32", np.array([scale2], dtype="<f4"))
+    for name in sorted(ck.t):
+        if name in consumed:
+            continue
+        _, _, dt, shape, _ = ck.t[name]
+        arr = _ck_array(ck, name).reshape(shape)
+        tensors[name] = (dt, arr)
+    dest.mkdir(parents=True, exist_ok=True)
+    names = sorted(tensors)
+    half = len(names) // 2
+    write_safetensors(dest / "consolidated-00001-of-00002.safetensors", {n: tensors[n] for n in names[:half]})
+    write_safetensors(dest / "consolidated-00002-of-00002.safetensors", {n: tensors[n] for n in names[half:]})
+    prm = json.loads((src / "params.json").read_text())
+    prm["quantization"] = {**(prm.get("quantization") or {}),
+                           "routed_experts_qformat": "nvfp4", "routed_experts_source_qformat": "mxfp4",
+                           "routed_experts_block_size_in": 16, "routed_experts_scale_format": "float8_e4m3fn",
+                           "routed_experts_global_scale_format": "float32"}
+    prm.setdefault("converted", {})["PackNvfp4RoutedExperts"] = True
+    (dest / "params.json").write_text(json.dumps(prm))
+    shutil.copyfile(src / "tekken.json", dest / "tekken.json")
+
+
+def expert_matrix_masks(nvroot: pathlib.Path):
+    """(prefix, expert, role, rows, cols, underflow mask) for every routed expert matrix in conversion order."""
+    ck = M.Checkpoint(nvroot)
+    g = M.Geometry(ck.params)
+    prefixes = [f"layers.{i}." for i in g.moe] + (["mtp_layers.0."] if g.mtp else [])
+    out = []
+    for p in prefixes:
+        for e in range(g.n_expert):
+            for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
+                base = f"{p}experts.{e}.{role}"
+                codes = np.frombuffer(ck.raw(base + ".weight"), np.uint8).reshape(rows, cols // 2)
+                scales4 = np.frombuffer(ck.raw(base + ".weight_scale"), np.uint8).reshape(rows, cols // 16)
+                scale2 = np.frombuffer(ck.raw(base + ".weight_scale_2"), "<f4")[0]
+                _, _, under = E.nvfp4_to_mxfp4(codes, scales4, scale2, return_underflow=True)
+                out.append((p, e, role, rows, cols, under.reshape(-1)))
+    return out
 
 
 def make_release(root: pathlib.Path, rng: np.random.Generator) -> None:
@@ -328,6 +396,117 @@ class TestNvfp4Inverse(unittest.TestCase):
         with mock.patch.object(E, "_E4M3_K", bad_lut):
             with self.assertRaises(S.ConvertError):
                 E.nvfp4_to_mxfp4(codes_f, scales4, scale2)
+
+
+class TestNvfp4Checkpoint(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.td = tempfile.TemporaryDirectory()
+        base = pathlib.Path(cls.td.name)
+        cls.release, cls.nvroot = base / "ckpt", base / "nvckpt"
+        cls.rel_pack, cls.nv_pack = base / "mini.basalt", base / "mini-nvfp4.basalt"
+        make_release(cls.release, np.random.default_rng(5))
+        make_nvfp4_checkpoint(cls.release, cls.nvroot)
+        cls.rel_proc = convert(cls.release, cls.rel_pack)
+        cls.nv_proc = convert(cls.nvroot, cls.nv_pack)
+        cls.masks = expert_matrix_masks(cls.nvroot)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.td.cleanup()
+
+    def _block_counts(self):
+        mf = ModelFile(str(self.nv_pack))
+        rmf = ModelFile(str(self.rel_pack))
+        raw = mf.read("experts")
+        rel = rmf.read("experts")
+        self.assertEqual(len(raw), len(rel))
+        conv = bytes([127]) + bytes(16)
+        under_total = differing = 0
+        at = 0
+        first_non_under = None
+        block_no = 0
+        for p, e, role, rows, cols, mask in self.masks:
+            n = mask.size
+            for i in range(n):
+                b = raw[at + i * 17:at + (i + 1) * 17]
+                r = rel[at + i * 17:at + (i + 1) * 17]
+                if mask[i]:
+                    self.assertEqual(b, conv, f"{p} expert {e} {role} underflow block {i}")
+                    under_total += 1
+                    if r != conv:
+                        differing += 1
+                else:
+                    self.assertEqual(b, r, f"{p} expert {e} {role} block {i}")
+                    if first_non_under is None:
+                        first_non_under = block_no
+                block_no += 1
+            at += n * 17
+        self.assertEqual(at, len(raw))
+        return under_total, differing, first_non_under
+
+    def test_nvfp4_converts_and_verifies(self):
+        self.assertEqual(self.rel_proc.returncode, 0, self.rel_proc.stdout + self.rel_proc.stderr)
+        self.assertEqual(self.nv_proc.returncode, 0, self.nv_proc.stdout + self.nv_proc.stderr)
+        meta = json.loads(ModelFile(str(self.nv_pack)).read("meta"))
+        self.assertIn("experts_nvfp4", meta["checkpoint"])
+        self.assertNotIn("experts_mxfp4", meta["checkpoint"])
+        self.assertIn("E4M3 scale 0", meta["checkpoint"]["experts_nvfp4"])
+        self.assertEqual(meta["checkpoint"]["experts_nvfp4"],
+                         "NVFP4 W4A16 (E2M1, F8_E4M3 per 16, FP32 per matrix) inverted bit-exact to ggml MXFP4 "
+                         "type 39; source blocks with E4M3 scale 0 are zero codes at UE8M0 127")
+        under_total, _, _ = self._block_counts()
+        self.assertGreater(under_total, 0)
+        r = verify(self.nv_pack, self.nvroot)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OK", r.stdout)
+
+    def test_verify_release_cross_check(self):
+        self.assertEqual(self.nv_proc.returncode, 0, self.nv_proc.stdout + self.nv_proc.stderr)
+        expected_under, expected_diff, first_non_under = self._block_counts()
+        self.assertGreater(expected_under, 0)
+        self.assertGreater(expected_diff, 0)
+        r = subprocess.run([sys.executable, str(HERE / "verify_mistral5.py"), str(self.nv_pack),
+                            "--checkpoint", str(self.nvroot), "--release-pack", str(self.rel_pack),
+                            "--workers", "2"], capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OK", r.stdout)
+        self.assertIn(f"{expected_under} underflow blocks, {expected_diff} differ from the release", r.stdout)
+        # --release-pack is refused for MXFP4 input
+        r = subprocess.run([sys.executable, str(HERE / "verify_mistral5.py"), str(self.rel_pack),
+                            "--checkpoint", str(self.release), "--release-pack", str(self.nv_pack),
+                            "--workers", "2"], capture_output=True, text=True, check=False)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        # direct cross-check reports the same counts
+        ck = M.Checkpoint(self.nvroot)
+        g = M.Geometry(ck.params)
+        experts = M.Experts(ck, g)
+        with multiprocessing.Pool(2) as pool:
+            got = V.cross_check_release(ModelFile(str(self.nv_pack)), ModelFile(str(self.rel_pack)),
+                                         ck, g, experts, pool)
+        self.assertEqual(got, (expected_under, expected_diff))
+        # a flipped non-underflow block fails the cross-check
+        bad = pathlib.Path(self.td.name) / "flipped.basalt"
+        shutil.copyfile(self.nv_pack, bad)
+        mf = ModelFile(str(self.nv_pack))
+        off, _ = mf.section("experts")
+        with open(bad, "r+b") as f:
+            f.seek(off + first_non_under * 17 + 3)
+            b = f.read(1)
+            f.seek(off + first_non_under * 17 + 3)
+            f.write(bytes([b[0] ^ 1]))
+        with multiprocessing.Pool(2) as pool:
+            with self.assertRaises(S.ConvertError):
+                V.cross_check_release(ModelFile(str(bad)), ModelFile(str(self.rel_pack)), ck, g, experts, pool)
+        # a release pack with a flipped non-underflow block makes verify fail the cross-check
+        bad_rel = pathlib.Path(self.td.name) / "release-flipped.basalt"
+        shutil.copyfile(self.rel_pack, bad_rel)
+        with open(bad_rel, "r+b") as f:
+            f.seek(off + first_non_under * 17 + 3)
+            b = f.read(1)
+            f.seek(off + first_non_under * 17 + 3)
+            f.write(bytes([b[0] ^ 1]))
+        self.assertFalse(V.verify(str(self.nv_pack), str(self.nvroot), 2, str(bad_rel)))
 
 if __name__ == "__main__":
     unittest.main()
