@@ -2,8 +2,11 @@
 an MTP block and a Pixtral vision tower) straight from Mistral's consolidated release (`consolidated-*.safetensors`,
 `params.json`, `tekken.json`), for tools/convert/convert.py.
 
-  experts             per MoE layer (and the MTP block's, last), n_expert blobs of [w1 (up) | w2 (down)] packed
-                      bit-exact as ggml MXFP4 (type 39) from the release's E2M1 nibbles and UE8M0 scales
+  experts             per MoE layer (and the MTP block's, last), n_expert blobs of [w1 (up) | w2 (down)] as ggml
+                      MXFP4 (type 39): from an MXFP4 release repacked bit-exact (E2M1 nibbles, UE8M0 scales), or
+                      from an NVFP4 W4A16 checkpoint inverted bit-exact (E2M1 nibbles, paired E4M3 scales per 16
+                      and one FP32 per matrix -> E8M0 scales; a block whose E4M3 scale underflowed to 0, meaning
+                      its source exponent fell below emax - 17, becomes zero codes at UE8M0 127)
   experts.layout      one `layer 39 39 offset blob_bytes` line per expert layer (the MTP block's is layer n_moe)
   gguf                every other tensor under Basalt's mistral5 names:
                         - projections the release stores with block-32 power-of-two scales (SDSA, shared experts,
@@ -35,7 +38,7 @@ import numpy as np
 
 import checkpoint as C
 import model_sections as S
-from checkpoint_experts import mxfp4_rows
+from checkpoint_experts import mxfp4_rows, nvfp4_to_mxfp4
 from fp8_fp4_codecs import _e4m3_f32_into
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -383,6 +386,21 @@ def _job(args):
                     return f"{label}: an E8M0 scale is NaN (0xFF)"
                 out.append(mxfp4_rows(codes, scales).tobytes())
         return b"".join(out)
+    if kind == "experts_nvfp4":
+        out = []
+        for label, spec in args[1]:
+            for (wp, woff), (sp, soff), (tp, toff), rows, cols in spec:
+                codes = np.frombuffer(_pread(wp, woff, rows * cols // 2), np.uint8).reshape(rows, cols // 2)
+                scales4 = np.frombuffer(_pread(sp, soff, rows * cols // 16), np.uint8).reshape(rows, cols // 16)
+                scale2 = np.frombuffer(_pread(tp, toff, 4), "<f4")[0]
+                try:
+                    codes_o, scales_o = nvfp4_to_mxfp4(codes, scales4, scale2)
+                except S.ConvertError as err:
+                    return f"{label}: {err}"
+                if (scales_o == 255).any():
+                    return f"{label}: an E8M0 scale is NaN (0xFF)"
+                out.append(mxfp4_rows(codes_o, scales_o).tobytes())
+        return b"".join(out)
     if kind == "mx":
         _, (wp, woff, _, wshape, _), sc, r0, r1, cols = args
         w = bf16_to_f32(_pread(wp, woff + r0 * cols * 2, (r1 - r0) * cols * 2), [r1 - r0, cols])
@@ -398,6 +416,44 @@ def _job(args):
     return f"unknown job {kind}"
 
 
+def _experts_dialect(ck: Checkpoint, prefixes, g: Geometry) -> str:
+    """Whether the routed experts use the MXFP4 or NVFP4 tensor dialect. Every expected w1/w2 matrix of `prefixes` is
+    checked: weight U8 [rows, cols/2]; MXFP4 = weight_scale U8 [rows, cols/32] and no weight_scale_2; NVFP4 =
+    weight_scale F8_E4M3 [rows, cols/16] and weight_scale_2 F32 [1]. A mix, a missing tensor or an unknown scale
+    form is an error naming the tensor; params.json quantization.routed_experts_qformat is cross-checked when present."""
+    dialect = None
+    for p in prefixes:
+        for e in range(g.n_expert):
+            for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
+                base = f"{p}experts.{e}.{role}"
+                ck.need(base + ".weight", "U8", [rows, cols // 2])
+                sc_name = base + ".weight_scale"
+                if sc_name not in ck.t:
+                    raise S.ConvertError(f"missing tensor {sc_name}")
+                _, _, dt, sh, _ = ck.t[sc_name]
+                s2_name = base + ".weight_scale_2"
+                if dt == "U8" and sh == [rows, cols // 32]:
+                    if s2_name in ck.t:
+                        raise S.ConvertError(f"{s2_name}: present beside the MXFP4 scale {sc_name}")
+                    d = "mxfp4"
+                elif dt == "F8_E4M3" and sh == [rows, cols // 16]:
+                    ck.need(s2_name, "F32", [1])
+                    d = "nvfp4"
+                else:
+                    raise S.ConvertError(f"{sc_name}: {dt} {sh}, expected U8 {[rows, cols // 32]} (MXFP4) or "
+                                         f"F8_E4M3 {[rows, cols // 16]} with weight_scale_2 (NVFP4)")
+                if dialect is None:
+                    dialect = d
+                elif d != dialect:
+                    raise S.ConvertError(f"{sc_name}: {d} scales in a checkpoint whose other experts use {dialect}")
+    if dialect is None:
+        raise S.ConvertError("the model has no routed expert layers")
+    q = (ck.params.get("quantization") or {}).get("routed_experts_qformat")
+    if q is not None and str(q).lower() != dialect:
+        raise S.ConvertError(f"params.json quantization.routed_experts_qformat is {q!r}, but the expert tensors are {dialect}")
+    return dialect
+
+
 class Experts:
     """The `experts` section: per MoE layer (the MTP block's last) n_expert blobs of [w1 | w2] in ggml MXFP4."""
 
@@ -407,13 +463,14 @@ class Experts:
         self.d_row = g.ff_exp // 32 * 17
         self.blob_bytes = g.ff_exp * self.up_row + g.latent * self.d_row
         self.prefixes = [f"layers.{i}." for i in g.moe] + (["mtp_layers.0."] if g.mtp else [])
+        self.dialect = _experts_dialect(ck, self.prefixes, g)
         self.layers = []
         off = 0
         for li, p in enumerate(self.prefixes):
-            for e in (0, g.n_expert - 1):
-                for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
-                    ck.need(f"{p}experts.{e}.{role}.weight", "U8", [rows, cols // 2])
-                    ck.need(f"{p}experts.{e}.{role}.weight_scale", "U8", [rows, cols // 32])
+            if self.dialect == "nvfp4":
+                for e in (0, g.n_expert - 1):
+                    for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
+                        ck.need(f"{p}experts.{e}.{role}.weight_scale_2", "F32", [1])
             self.layers.append((li, off, self.blob_bytes))
             off += self.blob_bytes * g.n_expert
         self.total = off
@@ -433,9 +490,13 @@ class Experts:
                     for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
                         wp, woff, _, _, _ = self.ck.t[f"{p}experts.{e}.{role}.weight"]
                         sp, soff, _, _, _ = self.ck.t[f"{p}experts.{e}.{role}.weight_scale"]
-                        spec.append(((wp, woff), (sp, soff), rows, cols))
+                        if self.dialect == "nvfp4":
+                            tp, toff, _, _, _ = self.ck.t[f"{p}experts.{e}.{role}.weight_scale_2"]
+                            spec.append(((wp, woff), (sp, soff), (tp, toff), rows, cols))
+                        else:
+                            spec.append(((wp, woff), (sp, soff), rows, cols))
                     batch.append((f"{p}expert {e}", spec))
-                yield ("experts", batch)
+                yield ("experts_nvfp4" if self.dialect == "nvfp4" else "experts", batch)
 
 
 def _bytes_to_unicode() -> dict[int, str]:
@@ -644,7 +705,10 @@ def build(a, Job, fingerprint, die) -> None:
                     "dir": pathlib.Path(a.checkpoint).name,
                     "params_sha256": hashlib.sha256((ck.dir / "params.json").read_bytes()).hexdigest(),
                     "tekken_sha256": hashlib.sha256((ck.dir / "tekken.json").read_bytes()).hexdigest(),
-                    "experts_mxfp4": "w1 / w2 E2M1 nibbles + UE8M0 scales repacked bit-exact to ggml MXFP4 (type 39)",
+                    **({"experts_nvfp4": "NVFP4 W4A16 (E2M1, F8_E4M3 per 16, FP32 per matrix) inverted bit-exact to "
+                                         "ggml MXFP4 type 39; source blocks with E4M3 scale 0 are zero codes at UE8M0 127"}
+                       if experts.dialect == "nvfp4" else
+                       {"experts_mxfp4": "w1 / w2 E2M1 nibbles + UE8M0 scales repacked bit-exact to ggml MXFP4 (type 39)"}),
                     "mxfp8_release": "BF16 rounded once to E4M3 under the release's power-of-two block-32 scales",
                     "mxfp8_own": "BF16 rounded once to E4M3 under the smallest power-of-two block-32 scale",
                 },
