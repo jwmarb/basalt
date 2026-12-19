@@ -28,6 +28,8 @@ namespace basalt::dense {
 // many sessions' windows share one read of the weights; a start holds window_rows(sessions) of them
 constexpr int kBatch = 128;
 constexpr int kWindow = 32;   // rows one session's decode window holds
+/// The default number of tokens a prompt chunk reads at once (at most: see Model::chunk).
+constexpr int kChunk = 4096;
 /// The rows a batch window of `sessions` sessions holds (model::batch_window_rows): every session's window side by side, at
 /// most kBatch, in whole groups of the window products.
 constexpr int window_rows(int sessions) {
@@ -136,6 +138,7 @@ enum class Drafter { None, Mtp, Block };
 
 struct Options {
     int64_t max_context = 0;            ///< cells each session holds
+    int prompt_chunk = 0;               ///< tokens a prompt chunk reads at once (0: kChunk)
     int sessions = 1;
     int spec = 0;                       ///< rows a decode window may hold (0 or 1: one)
     bool draft = false;                 ///< run the pack's drafter
@@ -208,11 +211,11 @@ bool attach_split(Model& m, int dev, int cut, const Weights& w, std::string& err
 /// Layers across `n_cards` (3 or more). `bounds` has `n_cards + 1` entries (0 .. n_layers), `devs[c]` is the CUDA device of
 /// card c (`devs[0]` is the main card), and `ws[c]` holds that card's layers. Card 0 is `m`, already built.
 bool attach_split_chain(Model& m, const int* devs, const int* bounds, const Weights* ws, int n_cards, std::string& err);
-/// Main-card bytes a second card's stage keeps (its hand-off buffers and the drafter features it holds back).
-uint64_t stage_main_bytes(const Geometry& g, const BlockDrafter& drafter);
+/// Main-card bytes a second card's stage keeps (its hand-off buffers and the drafter features it holds back) for `chunk` tokens.
+uint64_t stage_main_bytes(const Geometry& g, const BlockDrafter& drafter, int chunk = kChunk);
 /// Main-card bytes a prompt split keeps (its hand-off buffers and the drafter features it holds back); 0 when a context of
-/// `max_context` cells is too short for one.
-uint64_t prompt_split_main_bytes(const Geometry& g, const BlockDrafter& drafter, int64_t max_context);
+/// `max_context` cells holds no prompt over `2 * chunk` tokens.
+uint64_t prompt_split_main_bytes(const Geometry& g, const BlockDrafter& drafter, int64_t max_context, int chunk = kChunk);
 /// The cells of each attention layer a session keeps on the card (kv_resident's rule).
 int64_t resident_cells(int64_t max_context, int64_t kv_resident);
 /// Device bytes one session takes (its KV cells on the card, recurrent states and window rows) on a card that holds layers
@@ -224,8 +227,9 @@ uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int
 /// Page-locked host bytes one session's streamed K/V takes (0 without streaming).
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident);
 /// Device bytes the model's shared scratch takes for `sessions` sessions (with streaming, the VRAM copy a prompt chunk reads
-/// one layer's far cells from).
-uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0);
+/// one layer's far cells from); `chunk` is the prompt chunk rows counted in its scratch estimate (0: kMinChunk).
+uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0,
+                      int chunk = 0);
 /// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)

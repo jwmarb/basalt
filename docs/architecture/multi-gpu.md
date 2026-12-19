@@ -173,13 +173,14 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | Hy4-flash | 4 cards: experts by layer block | 2 cards | refused |
 | ERNIE-5.5-Flash | 4 cards: experts by layer block | 2 cards | refused |
 | Qwen3.8-27B | 2 cards: one prompt stage; decode stays on the main card | 8 cards | refused |
+| Muse Glimmer 1.5 | 2 cards: one prompt stage; decode stays on the main card | 8 cards | refused |
 | Inkling 2 Mini | 2 cards: the experts that spilled from the main card, held on the peer | 2 cards | refused |
 | Gemma 4 (single card only) | refused | refused | refused |
 | GLM-5.3-Flash | 2 cards: experts by layer block, computed in every expert block; no prompt share | refused | refused |
 
 `peer_ada` is set for Flash-Next and GLM-5.3-Flash. The block-deal models (DeepSeek, Hy4, ERNIE, GLM) share `core::ExpertTier`,
-which is their `PeerHooks`. Flash-Next's peer is `TierPeers` and its split `LayerSplit` (`src/models/qwen4exp/load`); the 27B's `Loaded`
-and Inkling's `InklingModel` derive both hooks.
+which is their `PeerHooks`. Flash-Next's peer is `TierPeers` and its split `LayerSplit` (`src/models/qwen4exp/load`); the 27B's and Muse Glimmer's `Loaded`
+classes and Inkling's `InklingModel` derive both hooks.
 
 Model-specific peer behaviour worth knowing when extending:
 
@@ -190,6 +191,9 @@ Model-specific peer behaviour worth knowing when extending:
 - **27B** peer: the prompt stage reads within the last layers of the model (`stage_lo`); a peer that would read nothing
   (`--kv-resident`, no prompt long enough at the context, no room for its layers) is refused. Split keeps each layer's cells and
   state on its card.
+- **Muse Glimmer 1.5** peer: two cards use 512-token prompt chunks; peer mode requires `--max-context`
+  greater than 1,024 tokens, and shorter reads stay on the main card. Split divides up to eight cards,
+  keeps output and drafter on main, and moves fp16/int8 KV only.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.

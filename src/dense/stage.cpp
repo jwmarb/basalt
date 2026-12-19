@@ -73,7 +73,7 @@ public:
     /// stage_ev[2i + 1]; with `tail` >= 0 the rows of the drafter's target layers `tap_layers` (those at or past l0) go to
     /// tap_rows[tail].
     void read(SessionState& ps, int i, int k, bool again, int64_t p, const int32_t* p3, const int32_t* bnd, int l0,
-              const std::vector<int>& tap_layers, int tail, bool read_last, int T = kChunk, uint8_t* last = nullptr);
+              const std::vector<int>& tap_layers, int tail, bool read_last, int T, uint8_t* last = nullptr);
     /// The layer split's: its decode hand-off (both models point at it).
     SplitHand split_hand;
     uint8_t* hand_mem = nullptr;                 // page-locked, mapped: split_hand's buffers
@@ -110,7 +110,7 @@ Stage::~Stage() {
 }
 
 void Stage::send(Model& m, SessionState& st, int k, bool again, float* tail) {
-    const size_t bytes = (size_t) kChunk * m.g.n_embd * 2;
+    const size_t bytes = (size_t) m.chunk * m.g.n_embd * 2;
     const cudaStream_t ms = st.stream;
     if (again) cudaStreamWaitEvent(ms, handed[k], 0);
     cudaMemcpyAsync(mout[k], m.cs.x, bytes, cudaMemcpyDeviceToDevice, ms);
@@ -211,10 +211,10 @@ std::vector<Region> cell_regions(const Model& m, const SessionState& main, const
 }
 
 // the stage's chunks whose drafter features the context ring still holds at the end of a read: at most this many
-int ring_tails(const BlockDrafter* bd) {
+int ring_tails(const BlockDrafter* bd, int chunk = kChunk) {
     if (!bd || !bd->present) return 0;
     const int64_t cap = (int64_t) bd->window + 256;   // a session's ring (SessionState::dctx_cap)
-    return (int) ((cap + kChunk - 1) / kChunk) + 1;
+    return (int) ((cap + chunk - 1) / chunk) + 1;
 }
 
 // the cells of attention layers ai0.. for `cells` positions and of the layers before for `low` (0: none), from `a`
@@ -252,7 +252,7 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
     lo = l;
     max_context = main.o.max_context;
     const Geometry& g = main.g;
-    const size_t T = kChunk, H = (size_t) g.n_embd;
+    const size_t T = split ? (size_t) kChunk : (size_t) main.chunk, H = (size_t) g.n_embd;
     const bool block = main.o.drafter == Drafter::Block;
     const BlockDrafter& bd = main.w.dflash;
     const int lend = layer_end > 0 ? layer_end : g.n_layers;
@@ -263,7 +263,7 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
     BlockDrafter probe;
     probe.present = block || bd.window > 0;
     probe.window = bd.window;
-    const int n_tail = ring_tails(probe.present ? &probe : nullptr);
+    const int n_tail = ring_tails(probe.present ? &probe : nullptr, (int) T);
     {
         const core::OnDevice on(dev);
         Options o = main.o;
@@ -271,7 +271,8 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
             o.layer_begin = l;
             o.layer_end = layer_end;   // 0: through the last layer
         } else {
-            o.max_context = kChunk;   // its decode scratch is never used: the stage reads prompt chunks only
+            o.max_context = (int64_t) T;   // its decode scratch is never used: the stage reads prompt chunks only
+            o.prompt_chunk = (int) T;
             o.sessions = 1;
             o.spec = 0;
         }
@@ -290,6 +291,10 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
         model->w.dflash.window = bd.window;
         model->w.dflash.target_layers = bd.target_layers.empty() ? targets : bd.target_layers;
         if (!model->ensure_chunk(err)) return false;
+        if (model->chunk != (int) T) {
+            err = "its prompt chunk does not match the main card's";
+            return false;
+        }
         if (split) {   // the landing residuals
             if (!arena.reserve(kSlots * T * H * 2 + 4096)) {
                 err = "out of device memory for its landing buffers";
@@ -309,7 +314,7 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
     }
     {
         const core::OnDevice on(main_dev);
-        const size_t bytes = stage_main_bytes(g, block ? bd : BlockDrafter{});
+        const size_t bytes = stage_main_bytes(g, probe, (int) T);
         if (cudaMalloc(&main_mem, bytes) != cudaSuccess) {
             err = "out of device memory for its buffers on the main card";
             return false;
@@ -356,7 +361,7 @@ StagePtr make_prompt_split(Model& main, int dev, int l_min, const Weights& w, st
     StagePtr p(new Stage());
     Stage& L = *p;
     const Geometry& g = main.g;
-    const size_t T = kChunk, H = (size_t) g.n_embd;
+    const size_t T = (size_t) main.chunk, H = (size_t) g.n_embd;
     const auto fail = [&](const std::string& what) {
         err = "CUDA" + std::to_string(dev) + ": " + what;
         return nullptr;
@@ -400,24 +405,26 @@ StagePtr make_prompt_split(Model& main, int dev, int l_min, const Weights& w, st
     const size_t pinned = Stage::kSlots * (T * H * 2 + L.kv_bytes) + L.tap_rows.size() * T * H * 2 + L.state_bytes +
                           core::StagedCopy::kBufs * kStatePiece;
     basalt::log::info("basalt dense", "prompt split: CUDA%d reads layers %d-%d of prompts over %d tokens; %.2f GiB of page-locked "
-                      "hand-off buffers", dev, l_min, g.n_layers - 1, 2 * kChunk, (double) pinned / 1073741824.0);
+                      "hand-off buffers", dev, l_min, g.n_layers - 1, (int) (2 * T), (double) pinned / 1073741824.0);
     return p;
 }
 
-uint64_t stage_main_bytes(const Geometry& g, const BlockDrafter& drafter) {
-    const int n_tail = ring_tails(&drafter);   // and one more: the main card's first chunk's, kept aside
-    const uint64_t T = kChunk, H = (uint64_t) g.n_embd;
+uint64_t stage_main_bytes(const Geometry& g, const BlockDrafter& drafter, int chunk) {
+    const int n_tail = ring_tails(&drafter, chunk);   // and one more: the main card's first chunk's, kept aside
+    const uint64_t T = (uint64_t) chunk, H = (uint64_t) g.n_embd;
     return Stage::kSlots * T * H * 2 + (uint64_t) (n_tail ? n_tail + 1 : 0) * T * H * 4;
 }
 
-uint64_t prompt_split_main_bytes(const Geometry& g, const BlockDrafter& drafter, int64_t max_context) {
-    return max_context <= 2 * (int64_t) kChunk ? 0 : stage_main_bytes(g, drafter);
+uint64_t prompt_split_main_bytes(const Geometry& g, const BlockDrafter& drafter, int64_t max_context, int chunk) {
+    return max_context <= 2 * (int64_t) chunk ? 0 : stage_main_bytes(g, drafter, chunk);
 }
 
 bool plan_prompt_split(Model& m, int dev, int l_min, const Weights& w, std::string& err) {
-    if (m.o.max_context <= 2 * (int64_t) kChunk) {
+    if (!m.ensure_chunk(err)) return false;
+    const int T = m.chunk;
+    if (m.o.max_context <= 2 * (int64_t) T) {
         basalt::log::info("basalt dense", "prompt split: off (a context of %lld holds no prompt over %d tokens)", (long long) m.o.max_context,
-                          2 * kChunk);
+                          2 * T);
         return true;
     }
     m.prompt_split = make_prompt_split(m, dev, l_min, w, err);
@@ -429,16 +436,17 @@ bool warm_prompt_split(Model& m, std::string& err) {
     Stage& L = *m.prompt_split;
     Model& lm = *L.model;
     const Geometry& g = m.g;
-    const size_t T = kChunk, H = (size_t) g.n_embd;
+    const int T = m.chunk;
+    const size_t H = (size_t) g.n_embd;
     const core::OnDevice on(L.dev);
-    std::memset(L.pos3, 0, ((size_t) kChunk * 3 + 4) * sizeof(int32_t));
-    L.pos3[1] = kChunk;
+    std::memset(L.pos3, 0, ((size_t) T * 3 + 4) * sizeof(int32_t));
+    L.pos3[1] = T;
     const cudaStream_t ls = L.st.stream;
     const int gi0 = count_kind(g, L.lo, Mixer::Gdn);
     cudaMemsetAsync(L.lin[0], 0, T * H * 2, ls);
     cudaMemcpyAsync(lm.cs.x, L.lin[0], T * H * 2, cudaMemcpyDeviceToDevice, ls);
-    chunk_start(lm, L.st, nullptr, nullptr, kChunk, L.pos3 + 4, L.pos3);
-    chunk_layers(lm, L.st, kChunk, 0, L.lo, g.n_layers, nullptr);
+    chunk_start(lm, L.st, nullptr, nullptr, T, L.pos3 + 4, L.pos3);
+    chunk_layers(lm, L.st, T, 0, L.lo, g.n_layers, nullptr);
     cudaMemsetAsync(L.st.gdn + (size_t) gi0 * L.st.gdn_floats, 0, (size_t) (g.gdn_layers() - gi0) * L.st.gdn_floats * 4, ls);
     if (cudaStreamSynchronize(ls) != cudaSuccess) {
         err = "CUDA" + std::to_string(L.dev) + ": warming the prompt layers failed: " + cudaGetErrorString(cudaGetLastError());
@@ -450,11 +458,11 @@ bool warm_prompt_split(Model& m, std::string& err) {
 bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* tokens, int n, int64_t pos,
                       const std::function<void(int)>& progress, const std::function<bool()>& stop, std::string& err) {
     const Geometry& g = m.g;
-    const int T = kChunk, H = g.n_embd;
+    if (!m.ensure_chunk(err)) return false;
+    const int T = m.chunk, H = g.n_embd;
     constexpr int S = Stage::kSlots;
     if (n <= 2 * T || st.mtp_kc != nullptr || pos + n > L.max_context) return false;
     const int l0 = L.lo;
-    if (!m.ensure_chunk(err)) return false;
     const bool block = m.o.drafter == Drafter::Block;
     const BlockDrafter& bd = m.w.dflash;
     const BlockDrafter* mtaps = block ? &bd : nullptr;
@@ -541,7 +549,7 @@ bool prompt_split_read(Stage& L, Model& m, SessionState& st, const int32_t* toke
         chunk_layers(m, st, T, p, 0, l0, mtaps);
         L.send(m, st, k, again, tail ? L.mtail[tail_pos.size()] : nullptr);
         // the stage reads its last layers beside the main card's next chunk
-        L.read(L.st, i, k, again, p, p3, bnd, l0, tap_layers, tail ? (int) tail_pos.size() : -1, read_last);
+        L.read(L.st, i, k, again, p, p3, bnd, l0, tap_layers, tail ? (int) tail_pos.size() : -1, read_last, T);
         std::vector<Region> cells = cell_regions(m, st, L.st, ai0, p, T);
         {   // its cells out beside the next chunk's read
             const core::OnDevice on(L.dev);

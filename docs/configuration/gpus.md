@@ -44,6 +44,7 @@ the shares, and checks the model's modes without loading it.
 | [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 5 cards: experts, a block of layers each | 2 cards | refused |
 | [Hy4-flash](../models/hy4-flash.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards: layers up to a cut, the rest with the head | refused |
 | [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
+| [Muse Glimmer 1.5](../models/muse-glimmer.md#context-and-hardware-limits) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
 | [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
 | [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards | refused |
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
@@ -101,7 +102,7 @@ or its room is gone) is refused too, with `use gpu 0`.
   path is torn down; a read whose shares are all zero never opens them. If the lane cannot be opened for a layer the arena does not
   cover, the whole prompt read fails (a `basalt::log::warn` line with the reason is the operator's clue) - a large prompt can fail
   on a card that is out of room rather than run slower.
-- **Prompt layers (Flash-Next, Qwen3.8-27B).** A long fresh part of a prompt is read as a pipeline over the cards while no other
+- **Prompt layers (Flash-Next, Qwen3.8-27B, Muse Glimmer 1.5).** A long fresh part of a prompt is read as a pipeline over the cards while no other
   conversation decodes: the main card reads the first layers of a chunk and hands it on, a peer reads the next layers while the cards
   before it read the next chunks, and the main card reads the last chunk whole. Decode never uses the stage.
   - Flash-Next's cuts come from the shares over layers 2 to the last. With two cards and no `gpu-share`, the share's cut is the most
@@ -110,6 +111,8 @@ or its room is gone) is refused too, with `use gpu 0`.
     `gpu-share` is kept exactly. A part shorter than a chunk, a chunk under 4,096 tokens, a
     chunk short enough to be read routed-only on a slower peer, and a prompt that arrives while other slots decode stay on the main
     card.
+  - Muse Glimmer 1.5 uses two cards and 512-token prompt chunks. Peer mode requires `--max-context`
+    greater than 1,024 tokens; shorter reads stay on the main card.
   - A peer's weights, prompt state and buffers go into its tier's last slots for the read, so outside a prompt decode does not change.
   - A loaded control vector is copied to every stage card.
 - **Per-operation splits (Flash-Next).** A peer whose memory is faster than the main card's takes a share of each GDN mixer and of the
@@ -151,6 +154,8 @@ model's experts or caches.
   second card) or where one card already holds most experts, `peer` (or one card) stays faster because the slower card paces the
   split ([Hy4-flash](../models/hy4-flash.md#cards)).
 - **Qwen3.8-27B:** the output is the main card's alone to the bit ([27B](../models/qwen38-27b.md#cards)).
+- **Muse Glimmer 1.5:** up to eight cards divide its layers; output and drafter stay on the main card,
+  and multi-GPU KV is fp16/int8 only.
 - **Inkling 2 Mini:** a split holds every expert of its layers on its card; it is slower than one card at the contexts where
   one card holds or copies back its experts ([Inkling](../models/inkling2.md#two-cards)).
 - A split costs a fixed part of a window per crossing: use it for a model or context that does not fit one card (or for Hy4-flash on
