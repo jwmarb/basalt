@@ -36,7 +36,10 @@ def e4m3_pow2_log2(byte: int) -> int:
 def f32_pow2_exponent(x) -> int:
     """A positive finite FP32 exact power of two -> its base-2 exponent k (the value is 2^k). Rejects zero, negatives,
     non-finite values and mantissas that are not zero (normal) or one-hot (subnormal)."""
-    bits = struct.unpack("<I", struct.pack("<f", float(x)))[0]
+    try:
+        bits = struct.unpack("<I", struct.pack("<f", float(x)))[0]
+    except (OverflowError, TypeError, ValueError) as err:
+        raise S.ConvertError(f"a weight_scale_2 is not representable as FP32: {x!r}") from err
     if bits & 0x80000000:
         raise S.ConvertError("a weight_scale_2 is negative")
     exp, mant = (bits >> 23) & 0xFF, bits & 0x7FFFFF

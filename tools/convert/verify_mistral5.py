@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import multiprocessing
+import os
 import pathlib
 import sys
 import tempfile
@@ -46,19 +47,32 @@ def _underflow_job(args):
     return out
 
 
+def _check_release_pack(release: ModelFile) -> None:
+    """The release side of the cross-check must be an MXFP4 release build, not another NVFP4 pack."""
+    rmeta = json.loads(release.read("meta"))
+    rckpt = rmeta.get("checkpoint") or {}
+    if "experts_mxfp4" not in rckpt or "experts_nvfp4" in rckpt:
+        raise S.ConvertError(f"{release.path}: --release-pack must be an MXFP4 release pack "
+                             "(meta.checkpoint needs experts_mxfp4 and not experts_nvfp4)")
+
+
 def cross_check_release(candidate, release, ck, g, experts, pool):
     """Compare an NVFP4 checkpoint pack `candidate` with an MXFP4 release pack `release`: both experts layouts and sizes
-    must match. Walks every expert matrix in Experts.jobs order and the 17-byte ggml blocks in order. Non-underflow
-    blocks must be byte-equal; underflow blocks in the candidate must be UE8M0 127 then 16 zero bytes (else a
-    convention violation). Counts the underflow blocks and separately those whose release block differs.
-    Returns (underflow_blocks, differing_blocks). Raises S.ConvertError on a mismatch or violation."""
+    must match and the release must be an MXFP4 pack, not the candidate (or another NVFP4 pack). Walks every expert
+    matrix in Experts.jobs order and the 17-byte ggml blocks in order. Non-underflow blocks must be byte-equal;
+    underflow blocks in the candidate must be UE8M0 127 then 16 zero bytes (else a convention violation). Counts the
+    underflow blocks and separately those whose release block differs. Returns (underflow_blocks, differing_blocks).
+    Raises S.ConvertError on a mismatch or violation."""
     candidate = candidate if isinstance(candidate, ModelFile) else ModelFile(str(candidate))
     release = release if isinstance(release, ModelFile) else ModelFile(str(release))
+    if os.path.realpath(candidate.path) == os.path.realpath(release.path):
+        raise S.ConvertError("release cross-check: the candidate and the release pack are the same file")
     if experts.dialect != "nvfp4":
         raise S.ConvertError("--release-pack applies to an NVFP4 checkpoint, not MXFP4")
     meta = json.loads(candidate.read("meta"))
     if "experts_nvfp4" not in (meta.get("checkpoint") or {}):
         raise S.ConvertError(f"{candidate.path}: not an NVFP4 checkpoint pack (meta.checkpoint has no experts_nvfp4)")
+    _check_release_pack(release)
     for name in ("experts", "experts.layout"):
         if name not in candidate.sections or name not in release.sections:
             raise S.ConvertError(f"release cross-check: {name} is missing from the candidate or the release")
@@ -124,8 +138,12 @@ def verify(pack: str, checkpoint: str, workers: int = 16, release_pack: str | No
     meta = json.loads(m.read("meta"))
     if meta.get("arch") != M.ARCH:
         raise S.ConvertError(f"{pack}: arch {meta.get('arch')!r}, not {M.ARCH}")
-    if release_pack is not None and "experts_nvfp4" not in (meta.get("checkpoint") or {}):
-        raise S.ConvertError(f"{pack}: --release-pack applies to a pack built from an NVFP4 checkpoint")
+    if release_pack is not None:
+        if os.path.realpath(pack) == os.path.realpath(release_pack):
+            raise S.ConvertError(f"{pack}: --release-pack must be a different pack than the candidate")
+        if "experts_nvfp4" not in (meta.get("checkpoint") or {}):
+            raise S.ConvertError(f"{pack}: --release-pack applies to a pack built from an NVFP4 checkpoint")
+        _check_release_pack(ModelFile(release_pack))
     ck = M.Checkpoint(checkpoint)
     print(f"{pack}: {len(m.names())} sections, {m.total_bytes} bytes; source {len(ck.files)} shards, {len(ck.t)} tensors")
     for n in m.names():
@@ -182,14 +200,21 @@ def verify(pack: str, checkpoint: str, workers: int = 16, release_pack: str | No
             if m.read(f"tokenizer/{p.name}") != p.read_bytes():
                 bad(f"tokenizer/{p.name}: differs from the source/checkpoint's")
         at = eoff
-        for blob in S.bounded_imap(pool, M._job, experts.jobs(), 8):
-            if isinstance(blob, str):
-                raise S.ConvertError(blob)
+        underflow_blocks = 0
+        for result in S.bounded_imap(pool, M._job, experts.jobs(), 8):
+            if isinstance(result, str):
+                raise S.ConvertError(result)
+            if isinstance(result, tuple):
+                blob, count = result
+                underflow_blocks += count
+            else:
+                blob = result
             same("experts", blob, emap, at) or bad_stop(problems)
             at += len(blob)
         if at - eoff != experts.total:
             bad(f"experts: {at - eoff} bytes verified, the layout has {experts.total}")
-        print(f"  experts: {experts.total} bytes repeated from the source/checkpoint", flush=True)
+        nv = f"; {underflow_blocks} underflow blocks zeroed to UE8M0 127 with zero codes" if experts.dialect == "nvfp4" else ""
+        print(f"  experts: {experts.total} bytes repeated from the source/checkpoint{nv}", flush=True)
         if release_pack is not None:
             if experts.dialect != "nvfp4":
                 raise S.ConvertError("--release-pack applies to an NVFP4 checkpoint, not MXFP4")

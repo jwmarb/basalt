@@ -52,8 +52,9 @@ The same converter also accepts primitive-ai's NVFP4 W4A16 repack of the release
 | `{p}experts.{e}.{w1,w2}.weight_scale_2` | F32 `[1]`, one per matrix, stored as-is |
 
 `p` is each MoE layer's prefix (and `mtp_layers.0.` for the MTP block). MXFP4 packs instead have U8
-`weight_scale [rows, cols/32]` and no `weight_scale_2`; the converter requires every expert matrix to use one dialect
-and cross-checks `params.json`'s `quantization.routed_experts_qformat` when present.
+`weight_scale [rows, cols/32]` and no `weight_scale_2`; the converter requires every expert matrix to use one dialect.
+`params.json`'s `quantization.routed_experts_qformat` is checked against the tensors when present, but the tensors
+decide: a disagreement prints a `warning:` on stderr instead of refusing the checkpoint.
 
 Forward, per matrix: `emax` is the largest source E8M0 scale byte, `weight_scale_2 = 2^(emax - 127) / 256 =
 2^(emax - 135)`, and a source 32-value block with exponent `e` becomes two NVFP4 blocks whose E4M3 scale is
@@ -63,10 +64,13 @@ bytes are left unchanged.
 The inverse recovers the MXFP4 (type 39) pack bit-exact:
 
 - `k = log2(weight_scale_2)`, `emax = k + 135`, requiring `0 <= emax <= 254` and an exact FP32 power of two.
-- Every paired pair of E4M3 scale bytes must be equal. A nonzero byte must be an exact positive power of two `2^k`
+- Every pair of adjacent E4M3 scale bytes (the two 16-value halves of a 32-value block) must be equal. A nonzero byte must be an exact positive power of two `2^k`
   (normal exponent with zero mantissa, or a one-hot subnormal), giving `e = k + emax - 8`.
 - Require `0 <= e <= 254`, `e <= emax` and `emax - e <= 17`; emit E8M0 byte `e` and copy the 16 code bytes unchanged.
 - A zero E4M3 scale pair is the underflowed block: emit E8M0 byte 127 and zero the block's 32 E2M1 codes.
+
+Conversion and `--verify` report how many blocks the underflow convention zeroed (19,703,425 for the real NVFP4
+checkpoint); `--release-pack` also counts separately those whose MXFP4 release block differs.
 
 Anything the forward transform could not produce (unequal paired scales, a non-power-of-two E4M3 byte, a bad
 `weight_scale_2`, an out-of-range exponent, mixed dialects) is refused. The emitted pack is ordinary MXFP4: the
@@ -103,8 +107,24 @@ How each tensor rounds and what it costs in quality: [precision](../precision/mi
 python3 tools/convert/convert.py --verify Mistral-5-Nano-Preview-MXFP4.basalt --checkpoint Mistral-5-Nano-Preview --workers 16
 ```
 
-reads the pack back against the release it was built from and writes nothing: every section's SHA-256, the sources and the
-two JSON files against `meta`, the tensor table against the converter's plan of the release, every expert and every tensor
-repeated from the release (the roundings are deterministic) and compared byte for byte, the experts layout, and the
-tokenizer sections. It exits 0 when everything agrees. `tools/convert/test_checkpoint_mistral5.py` converts and verifies a
-small synthetic release and shows that a flipped byte in any section kind is refused.
+reads the pack back against the source it was built from and writes nothing: every section's SHA-256, the sources and the
+two JSON files against `meta`, the tensor table against the converter's plan of the source, every expert and every tensor
+repeated from the source (the roundings are deterministic) and compared byte for byte, the experts layout, and the
+tokenizer sections. `--checkpoint` may be either the consolidated release or the NVFP4 W4A16 checkpoint the pack was built
+from; for an NVFP4 pack it also reports the number of underflow blocks zeroed by the convention. It exits 0 when
+everything agrees.
+
+For a pack built from the NVFP4 checkpoint, `--release-pack` additionally compares its experts against the MXFP4 release
+pack (refused if the candidate is MXFP4, if the release is not an MXFP4 release pack, or if candidate and release are the
+same file):
+
+```sh
+python3 tools/convert/convert.py --verify Mistral-5-Nano-Preview-NVFP4.basalt \
+  --checkpoint NemoChonk-Nano-95B-A7B-Preview-NVFP4A16 \
+  --release-pack Mistral-5-Nano-Preview-MXFP4.basalt --workers 16
+```
+
+The same check is available standalone as
+`tools/convert/verify_mistral5.py PACK --checkpoint DIR [--release-pack RELEASE.basalt] [--workers N]`.
+`tools/convert/test_checkpoint_mistral5.py` converts and verifies a small synthetic release and shows that a flipped byte
+in any section kind is refused.

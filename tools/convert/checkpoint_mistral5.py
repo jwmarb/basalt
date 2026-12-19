@@ -53,6 +53,11 @@ ROWS_PER_JOB = 2048
 N_SPECIAL = 1000
 
 
+def _warn(msg: str) -> None:
+    """A non-fatal notice on stderr, as convert.py writes its warnings."""
+    print(f"warning: {msg}", file=sys.stderr, flush=True)
+
+
 def _pread(path: str, off: int, n: int) -> bytes:
     with open(path, "rb") as f:
         f.seek(off)
@@ -388,19 +393,21 @@ def _job(args):
         return b"".join(out)
     if kind == "experts_nvfp4":
         out = []
+        underflow_blocks = 0
         for label, spec in args[1]:
             for (wp, woff), (sp, soff), (tp, toff), rows, cols in spec:
                 codes = np.frombuffer(_pread(wp, woff, rows * cols // 2), np.uint8).reshape(rows, cols // 2)
                 scales4 = np.frombuffer(_pread(sp, soff, rows * cols // 16), np.uint8).reshape(rows, cols // 16)
                 scale2 = np.frombuffer(_pread(tp, toff, 4), "<f4")[0]
                 try:
-                    codes_o, scales_o = nvfp4_to_mxfp4(codes, scales4, scale2)
+                    codes_o, scales_o, under = nvfp4_to_mxfp4(codes, scales4, scale2, return_underflow=True)
                 except S.ConvertError as err:
                     return f"{label}: {err}"
+                underflow_blocks += int(under.sum())
                 if (scales_o == 255).any():
                     return f"{label}: an E8M0 scale is NaN (0xFF)"
                 out.append(mxfp4_rows(codes_o, scales_o).tobytes())
-        return b"".join(out)
+        return b"".join(out), underflow_blocks
     if kind == "mx":
         _, (wp, woff, _, wshape, _), sc, r0, r1, cols = args
         w = bf16_to_f32(_pread(wp, woff + r0 * cols * 2, (r1 - r0) * cols * 2), [r1 - r0, cols])
@@ -420,7 +427,8 @@ def _experts_dialect(ck: Checkpoint, prefixes, g: Geometry) -> str:
     """Whether the routed experts use the MXFP4 or NVFP4 tensor dialect. Every expected w1/w2 matrix of `prefixes` is
     checked: weight U8 [rows, cols/2]; MXFP4 = weight_scale U8 [rows, cols/32] and no weight_scale_2; NVFP4 =
     weight_scale F8_E4M3 [rows, cols/16] and weight_scale_2 F32 [1]. A mix, a missing tensor or an unknown scale
-    form is an error naming the tensor; params.json quantization.routed_experts_qformat is cross-checked when present."""
+    form is an error naming the tensor; params.json quantization.routed_experts_qformat is cross-checked when present,
+    but a mismatch warns and the tensors decide."""
     dialect = None
     for p in prefixes:
         for e in range(g.n_expert):
@@ -450,7 +458,8 @@ def _experts_dialect(ck: Checkpoint, prefixes, g: Geometry) -> str:
         raise S.ConvertError("the model has no routed expert layers")
     q = (ck.params.get("quantization") or {}).get("routed_experts_qformat")
     if q is not None and str(q).lower() != dialect:
-        raise S.ConvertError(f"params.json quantization.routed_experts_qformat is {q!r}, but the expert tensors are {dialect}")
+        _warn(f"params.json quantization.routed_experts_qformat is {q!r}, but the expert tensors are {dialect}; "
+              "following the tensors")
     return dialect
 
 
@@ -466,11 +475,7 @@ class Experts:
         self.dialect = _experts_dialect(ck, self.prefixes, g)
         self.layers = []
         off = 0
-        for li, p in enumerate(self.prefixes):
-            if self.dialect == "nvfp4":
-                for e in (0, g.n_expert - 1):
-                    for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
-                        ck.need(f"{p}experts.{e}.{role}.weight_scale_2", "F32", [1])
+        for li in range(len(self.prefixes)):
             self.layers.append((li, off, self.blob_bytes))
             off += self.blob_bytes * g.n_expert
         self.total = off
@@ -661,12 +666,22 @@ def build(a, Job, fingerprint, die) -> None:
             for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
                 job.file(f"tokenizer/{p.name}", p)
 
+            underflow_blocks = 0
+
             def expert_chunks():
-                for blob in S.bounded_imap(pool, _job, experts.jobs(), 8):
-                    if isinstance(blob, str):
-                        raise S.ConvertError(blob)
+                nonlocal underflow_blocks
+                for result in S.bounded_imap(pool, _job, experts.jobs(), 8):
+                    if isinstance(result, str):
+                        raise S.ConvertError(result)
+                    if isinstance(result, tuple):
+                        blob, count = result
+                        underflow_blocks += count
+                    else:
+                        blob = result
                     yield blob
             job.chunks("experts", expert_chunks())
+            if experts.dialect == "nvfp4":
+                print(f"  experts: {underflow_blocks} underflow blocks zeroed to UE8M0 127 with zero codes", flush=True)
             job.bytes("experts.layout", experts.layout_text())
             t = time.time()
             parts, tens = [], {}

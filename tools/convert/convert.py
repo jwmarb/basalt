@@ -582,6 +582,8 @@ def main():
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
+    ap.add_argument("--release-pack", metavar="PACK.basalt",
+                    help="with --verify PACK --checkpoint DIR: compare an NVFP4 pack's experts against this MXFP4 release pack")
     ap.add_argument("--dspark", metavar="FILE|DIR", help="deepseek41: DSpark GGUF or (with --gguf) the matching release directory")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
     ap.add_argument("--experts-mxfp8", metavar="LAYERS",
@@ -704,6 +706,8 @@ def main():
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
         ap.error("--experts-mxfp8 goes with a --checkpoint (gemma4 or Qwen4 MoE) and no --sections-from, or with --splice and a qwen4exp --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
+    if a.release_pack and not (a.verify and a.checkpoint and not a.gguf):
+        ap.error("--release-pack goes with --verify PACK --checkpoint DIR")
     if a.dry_run and (
         a.mtp or a.splice or a.into or a.roll_back or a.undo_dir or a.verify
         or (not a.gguf and not (a.requant_dense_q6k or a.exl3 or a.checkpoint))
@@ -774,10 +778,10 @@ def main():
         ap.error("--dense-q6k needs --nvfp4")
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's release: repeat its conversion
         if a.out or a.sections_from or a.dspark or a.dflash2:
-            ap.error("--verify with --checkpoint takes nothing else but --workers")
+            ap.error("--verify with --checkpoint takes nothing else but --workers and --release-pack")
         import verify_mistral5
         try:
-            ok = verify_mistral5.verify(a.verify, a.checkpoint, a.workers)
+            ok = verify_mistral5.verify(a.verify, a.checkpoint, a.workers, a.release_pack)
         except S.ConvertError as e:
             die(str(e))
         sys.exit(0 if ok else 1)
