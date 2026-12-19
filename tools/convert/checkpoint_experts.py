@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+import struct
 
 import numpy as np
 
@@ -12,6 +13,113 @@ from fp8_fp4_codecs import _E4M3_CHUNK, _FP8_ROW_CHUNK, _e4m3_f32_into, _e4m3_f6
 
 
 # ------------------------------------------------------------------ routed experts
+def e4m3_pow2_log2(byte: int) -> int:
+    """A finite positive power-of-two E4M3FN code -> its base-2 exponent k (the code is 2^k). Rejects the sign bit,
+    NaN (0x7F), zero and any mantissa that is not zero (normal) or one-hot (subnormal)."""
+    b = int(byte)
+    if not 0 <= b <= 255:
+        raise S.ConvertError(f"E4M3 scale byte {b} out of range")
+    if b & 0x80:
+        raise S.ConvertError(f"E4M3 scale 0x{b:02x} is negative")
+    exp, mant = (b >> 3) & 0x0F, b & 0x07
+    if exp == 15 and mant == 7:
+        raise S.ConvertError("E4M3 scale 0x7f is NaN")
+    if exp:
+        if mant:
+            raise S.ConvertError(f"E4M3 scale 0x{b:02x} is not a power of two")
+        return exp - 7
+    if mant == 0 or mant & (mant - 1):
+        raise S.ConvertError(f"E4M3 scale 0x{b:02x} is not a positive power of two")
+    return -9 + (mant & -mant).bit_length() - 1
+
+
+def f32_pow2_exponent(x) -> int:
+    """A positive finite FP32 exact power of two -> its base-2 exponent k (the value is 2^k). Rejects zero, negatives,
+    non-finite values and mantissas that are not zero (normal) or one-hot (subnormal)."""
+    bits = struct.unpack("<I", struct.pack("<f", float(x)))[0]
+    if bits & 0x80000000:
+        raise S.ConvertError("a weight_scale_2 is negative")
+    exp, mant = (bits >> 23) & 0xFF, bits & 0x7FFFFF
+    if exp == 0xFF:
+        raise S.ConvertError("a weight_scale_2 is not finite")
+    if bits == 0:
+        raise S.ConvertError("a weight_scale_2 is zero")
+    if exp:
+        if mant:
+            raise S.ConvertError("a weight_scale_2 is not an exact power of two")
+        return exp - 127
+    if mant & (mant - 1):
+        raise S.ConvertError("a weight_scale_2 is not an exact power of two")
+    return -149 + (mant & -mant).bit_length() - 1
+
+
+def _e4m3_log2_table() -> np.ndarray:
+    lut = np.full(256, -10000, np.int16)
+    for b in range(1, 256):
+        try:
+            lut[b] = e4m3_pow2_log2(b)
+        except S.ConvertError:
+            pass
+    return lut
+
+
+_E4M3_K = _e4m3_log2_table()
+
+
+def nvfp4_to_mxfp4(codes: np.ndarray, scales4: np.ndarray, scale2,
+                   return_underflow: bool = False):
+    """Invert primitive-ai's NVFP4 expert repack to ggml MXFP4 (type 39). `codes` [rows, cols/2] E2M1 nibbles (low nibble
+    = earlier element); `scales4` [rows, cols/16] F8_E4M3, two adjacent blocks per source 32-value block; `scale2` one
+    FP32 per matrix, 2^(emax - 135). Every paired E4M3 scale must agree (the forward transform writes the same byte
+    twice); a zero pair is a block whose source exponent fell below emax - 17 and is emitted as UE8M0 127 with zero
+    codes. A nonzero pair must be an exact power of two 2^k with e = k + emax - 8 in [0, 254], e <= emax and
+    emax - e <= 17. Codes are copied unchanged (the forward transform left the packed bytes untouched). Returns
+    (codes_out, scales_out) and, with return_underflow, the [rows, cols/32] underflow mask."""
+    codes = np.asarray(codes)
+    scales4 = np.asarray(scales4)
+    if codes.dtype != np.uint8 or codes.ndim != 2:
+        raise S.ConvertError(f"NVFP4 codes must be U8 [rows, cols/2], got {codes.dtype} {codes.shape}")
+    rows, half = codes.shape
+    cols = half * 2
+    if cols % 32:
+        raise S.ConvertError(f"NVFP4 codes have {cols} columns, not a multiple of 32")
+    if scales4.dtype != np.uint8 or scales4.shape != (rows, cols // 16):
+        raise S.ConvertError(f"NVFP4 scales {scales4.dtype} {scales4.shape} do not match codes {codes.shape}")
+    emax = f32_pow2_exponent(scale2) + 135
+    if not 0 <= emax <= 254:
+        raise S.ConvertError(f"a weight_scale_2 gives emax {emax}, outside 0..254")
+    nb = cols // 32
+    sc = scales4.reshape(rows, nb, 2)
+    a, b = sc[:, :, 0], sc[:, :, 1]
+    mism = np.argwhere(a != b)
+    if mism.size:
+        r, blk = mism[0]
+        raise S.ConvertError(f"NVFP4 block ({int(r)}, {int(blk)}): paired E4M3 scales differ "
+                              f"(0x{int(a[r, blk]):02x} != 0x{int(b[r, blk]):02x})")
+    under = a == 0
+    k = _E4M3_K[a]
+    bad = ~under & (k == -10000)
+    if bad.any():
+        r, blk = np.argwhere(bad)[0]
+        raise S.ConvertError(f"NVFP4 block ({int(r)}, {int(blk)}): E4M3 scale 0x{int(a[r, blk]):02x} "
+                              "is not a positive power of two")
+    e = k.astype(np.int32) + emax - 8
+    bad_e = ~under & ((e < 0) | (e > 254) | (e > emax) | (emax - e > 17))
+    if bad_e.any():
+        r, blk = np.argwhere(bad_e)[0]
+        raise S.ConvertError(f"NVFP4 block ({int(r)}, {int(blk)}): recovered E8M0 exponent {int(e[r, blk])} "
+                              f"is out of range (emax {emax}, expected {max(0, emax - 17)}..{min(254, emax)})")
+    scales_out = np.empty((rows, nb), np.uint8)
+    scales_out[under] = 127
+    scales_out[~under] = e[~under].astype(np.uint8)
+    codes_out = np.ascontiguousarray(codes).reshape(rows, nb, 16).copy()
+    codes_out[under] = 0
+    codes_out = codes_out.reshape(rows, half)
+    if return_underflow:
+        return codes_out, scales_out, under
+    return codes_out, scales_out
+
+
 def nvfp4_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     """Model Optimizer's NVFP4 rows -> Basalt's blocks. `codes` [rows, cols/2]: value 2i in the low nibble of byte i,
     2i+1 in the high one; `scales` [rows, cols/16] UE4M3. A Basalt block of 64 values is 4 scale bytes then 32 code

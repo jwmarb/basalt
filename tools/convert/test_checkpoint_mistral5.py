@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -21,6 +22,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 
+import checkpoint_experts as E  # noqa: E402
 import checkpoint_mistral5 as M  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import ModelFile  # noqa: E402
@@ -87,6 +89,26 @@ def write_safetensors(path: pathlib.Path, tensors: dict) -> None:
 
 def bf16(x: np.ndarray) -> np.ndarray:
     return (np.ascontiguousarray(x, dtype=np.float32).view(np.uint32) >> 16).astype("<u2")
+
+
+def forward_nvfp4(codes: np.ndarray, scales: np.ndarray):
+    """Test-local numpy port of primitive-ai's forward NVFP4 transform: (codes U8 [rows, cols/2], MXFP4 E8M0 scales
+    [rows, cols/32]) -> (codes unchanged, F8_E4M3 scales [rows, cols/16], FP32 weight_scale_2, raw k offsets)."""
+    rows, half = codes.shape
+    cols = half * 2
+    s = np.asarray(scales, dtype=np.uint8)
+    assert s.shape == (rows, cols // 32), (s.shape, rows, cols)
+    assert int(s.max()) < 255, "E8M0 NaN scale"
+    emax = int(s.max())
+    scale2 = np.float32(2.0 ** (emax - 135))
+    k = s.astype(np.int32) - emax + 8             # source block exponent relative to weight_scale_2
+    sc = np.zeros(s.shape, dtype=np.uint8)
+    exact = (k >= -9) & (k <= 8)
+    norm = exact & (k >= -6)
+    sc[norm] = ((k[norm] + 7) << 3).astype(np.uint8)
+    sub = exact & (k < -6)
+    sc[sub] = (1 << (k[sub] + 9)).astype(np.uint8)
+    return codes.copy(), np.repeat(sc, 2, axis=1), scale2, k
 
 
 def make_release(root: pathlib.Path, rng: np.random.Generator) -> None:
@@ -235,6 +257,77 @@ class TestMistral5Pack(unittest.TestCase):
         r = verify(self.out, other)
         self.assertNotEqual(r.returncode, 0)
 
+
+
+class TestNvfp4Inverse(unittest.TestCase):
+    def test_pow2_decoders(self):
+        for k in range(-9, 9):
+            if k >= -6:
+                byte = (k + 7) << 3
+            else:
+                byte = 1 << (k + 9)
+            self.assertEqual(E.e4m3_pow2_log2(byte), k, hex(byte))
+        for bad in (0x00, 0x80, 0x89, 0x7F, 0x49, 0x81):
+            with self.assertRaises(S.ConvertError):
+                E.e4m3_pow2_log2(bad)
+        for k in (-126, -20, 0, 1, 127):
+            self.assertEqual(E.f32_pow2_exponent(np.float32(2.0 ** k)), k)
+        for k in (-149, -140, -127):
+            self.assertEqual(E.f32_pow2_exponent(np.float32(2.0 ** k)), k)
+        for bad in (0.0, -1.0, 3.0, np.float32(1.5), np.float32(np.inf), np.float32(np.nan)):
+            with self.assertRaises(S.ConvertError):
+                E.f32_pow2_exponent(bad)
+
+    def test_nvfp4_inverse_round_trip(self):
+        rng = np.random.default_rng(11)
+        for emax in (120, 135, 150, 200):
+            with self.subTest(emax=emax):
+                rows, cols = 4, 64
+                scales = np.array([[emax, emax - 1], [emax - 17, emax - 18],
+                                   [emax - 9, emax - 25], [emax - 3, emax - 16]], dtype=np.uint8)
+                # every nibble 0..15 appears in both low and high positions
+                codes = (np.arange(rows * cols // 2, dtype=np.uint8).reshape(rows, cols // 2) * np.uint8(17))
+                codes = (codes + rng.integers(0, 16, size=codes.shape, dtype=np.uint8)).astype(np.uint8)
+                codes[0, :16] = np.arange(16, dtype=np.uint8) | (np.arange(15, -1, -1, dtype=np.uint8) << 4)
+                codes_f, scales4, scale2, k = forward_nvfp4(codes, scales)
+                self.assertEqual(scales4.shape, (rows, cols // 16))
+                self.assertTrue(np.array_equal(scales4[:, 0::2], scales4[:, 1::2]))
+                out_c, out_s, under = E.nvfp4_to_mxfp4(codes_f, scales4, scale2, return_underflow=True)
+                expect_under = k < -9
+                self.assertTrue(np.array_equal(under, expect_under))
+                exact = ~expect_under
+                self.assertTrue(np.array_equal(out_s[exact], scales[exact]))
+                self.assertTrue(np.array_equal(out_c.reshape(rows, cols // 32, 16)[exact],
+                                               codes.reshape(rows, cols // 32, 16)[exact]))
+                if expect_under.any():
+                    self.assertTrue((out_s[expect_under] == 127).all())
+                    self.assertTrue((out_c.reshape(rows, cols // 32, 16)[expect_under] == 0).all())
+
+        # rejections from anything the forward transform cannot produce
+        codes = np.zeros((2, 32), dtype=np.uint8)
+        scales = np.full((2, 2), 135, dtype=np.uint8)
+        codes_f, scales4, scale2, k = forward_nvfp4(codes, scales)
+        bad_pairs = scales4.copy()
+        bad_pairs[0, 1] = 0x70
+        with self.assertRaises(S.ConvertError):
+            E.nvfp4_to_mxfp4(codes_f, bad_pairs, scale2)
+        for bad_scale in (0x49, 0x7F, 0x81):
+            bad_nonpow2 = np.full_like(scales4, bad_scale)
+            with self.assertRaises(S.ConvertError):
+                E.nvfp4_to_mxfp4(codes_f, bad_nonpow2, scale2)
+        for bad_s2 in (0.0, -1.0, 3.0, np.float32(np.inf), np.float32(np.nan), np.float32(2.0 ** 120)):
+            with self.assertRaises(S.ConvertError):
+                E.nvfp4_to_mxfp4(codes_f, scales4, bad_s2)
+        # e below 0 (emax < 17 with the smallest exact subnormal scale)
+        small = np.full_like(scales4, 0x01)
+        with self.assertRaises(S.ConvertError):
+            E.nvfp4_to_mxfp4(codes_f, small, np.float32(2.0 ** (10 - 135)))
+        # e > emax (exercised directly by a table entry above the E4M3 range; no valid E4M3 byte reaches it today)
+        bad_lut = E._E4M3_K.copy()
+        bad_lut[0x78] = 9
+        with mock.patch.object(E, "_E4M3_K", bad_lut):
+            with self.assertRaises(S.ConvertError):
+                E.nvfp4_to_mxfp4(codes_f, scales4, scale2)
 
 if __name__ == "__main__":
     unittest.main()
