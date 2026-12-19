@@ -1,11 +1,12 @@
 """Tests for checkpoint_museglimmer_int4.py (convert.py --checkpoint DIR [--drafter DIR], no --sections-from) on a
 tiny synthetic fractional_q4 checkpoint: four layers (three sliding_attention then a full_attention) at hidden 512,
-FF 512, vocab 512, two query heads of 128 and one key head, every projection stored the release's way
+FF 512, vocab 512, four query heads of 128 and two key/value heads, every projection stored the release's way
 (weight_packed U8 [N, K/2], weight_scale / weight_offset F16 [N, K/256]), and a two-layer packed-INT4 assistant over
-target layers [1, 3].  The pack's FRACQ4 blocks must dequantize bit for bit to (code + offset) * scale, q_proj and
-gate_proj must interleave per head, q and k rows must not move, the four layer norms must carry Basalt's "+1" and
-the output norm must not, the synthesized q / k norms must be the constants, and the assistant's fc split, conv
-mapping, selector and Q8_0 weights must land where the contract puts them.
+target layers [1, 3].  The text model's attention heads are padded from 128 to 256 rows or columns, with zero-filled
+padding and the original values preserved; the assistant stays at head_dim 128.  The pack's FRACQ4 blocks must
+dequantize bit for bit to (code + offset) * scale, q_proj and gate_proj must interleave per head after padding, and
+the four layer norms must carry Basalt's "+1".  The synthesized q / k norms, assistant fc split, conv mapping,
+selector and Q8_0 weights must land where the contract puts them.
 
     python3 tools/convert/test_checkpoint_museglimmer_int4.py
     python3 -m unittest discover -s tools/convert -p 'test_checkpoint_museglimmer_int4.py'"""
@@ -32,8 +33,12 @@ import tokenizer  # the reference tokenizer of the pack's tokenizer/ directory
 H = 512                    # hidden size: two FRACQ4 groups a row
 FF = 512                   # dense intermediate size
 VOCAB = 512
-NHEAD, NKV, HD = 2, 1, 128
+NHEAD, NKV, HD = 4, 2, 128
+PADDED_HD = 2 * HD
 Q_ROWS, K_ROWS = NHEAD * HD, NKV * HD
+Q_PADDED_ROWS = NHEAD * 2 * PADDED_HD
+KV_PADDED_ROWS = NKV * PADDED_HD
+O_PADDED_COLS = NHEAD * PADDED_HD
 LAYERS = 4                 # three sliding_attention then a full_attention
 TARGETS = [1, 3]           # the assistant's two layers tap the model's 1st and 3rd
 RANK = 256
@@ -297,14 +302,14 @@ class MuseGlimmerInt4Test(unittest.TestCase):
             "token_embd.weight": ("BF16", [H_, V]),
             "output.weight": ("FRACQ4", [H_, V]),
             "output_norm.weight": ("F32", [H_]),
-            "blk.0.attn_q.weight": ("FRACQ4", [H_, 2 * Q_ROWS]),
-            "blk.0.attn_k.weight": ("FRACQ4", [H_, K_ROWS]),
-            "blk.0.attn_v.weight": ("FRACQ4", [H_, K_ROWS]),
-            "blk.0.attn_output.weight": ("FRACQ4", [Q_ROWS, H_]),
+            "blk.0.attn_q.weight": ("FRACQ4", [H_, Q_PADDED_ROWS]),
+            "blk.0.attn_k.weight": ("FRACQ4", [H_, KV_PADDED_ROWS]),
+            "blk.0.attn_v.weight": ("FRACQ4", [H_, KV_PADDED_ROWS]),
+            "blk.0.attn_output.weight": ("FRACQ4", [O_PADDED_COLS, H_]),
             "blk.3.ffn_gate.weight": ("FRACQ4", [H_, FF_]),
             "blk.3.ffn_down.weight": ("FRACQ4", [FF_, H_]),
             "blk.0.attn_norm.weight": ("F32", [H_]),
-            "blk.0.attn_q_norm.weight": ("F32", [HD]),
+            "blk.0.attn_q_norm.weight": ("F32", [PADDED_HD]),
             "dflash.fc.0.weight": ("FRACQ4", [H_, H_]),
             "dflash.fc.1.weight": ("FRACQ4", [H_, H_]),
             "dflash.hidden_norm.weight": ("F32", [H_]),
@@ -342,41 +347,91 @@ class MuseGlimmerInt4Test(unittest.TestCase):
         self.check_fracq4("output.weight", *fx.frac_src["lm_head"])
         for l in (0, 3):
             p = f"{P}layers.{l}."
-            self.check_fracq4(f"blk.{l}.attn_k.weight", *fx.frac_src[p + "self_attn.k_proj"])
-            self.check_fracq4(f"blk.{l}.attn_v.weight", *fx.frac_src[p + "self_attn.v_proj"])
-            self.check_fracq4(f"blk.{l}.attn_output.weight", *fx.frac_src[p + "self_attn.o_proj"])
             self.check_fracq4(f"blk.{l}.ffn_gate.weight", *fx.frac_src[p + "mlp.gate_proj"])
             self.check_fracq4(f"blk.{l}.ffn_up.weight", *fx.frac_src[p + "mlp.up_proj"])
             self.check_fracq4(f"blk.{l}.ffn_down.weight", *fx.frac_src[p + "mlp.down_proj"])
 
-    def test_q_gate_interleave_is_per_head(self):
-        """attn_q's rows are, per head, the query head's 128 rows then the gate head's 128 -- not query-then-gate."""
+    def test_q_gate_interleave_is_padded_per_head(self):
+        """Each head is query[128], zero[128], gate[128], zero[128]."""
         fx, p = self.fx, self.p
         for l in (0, 3):
             P = f"model.language_model.layers.{l}."
             qb = ref_blocks(*fx.frac_src[P + "self_attn.q_proj"])
             gb = ref_blocks(*fx.frac_src[P + "self_attn.gate_proj"])
-            want = np.empty((2 * Q_ROWS, H // GROUP, BLOCK), np.uint8)
+            want = np.zeros((Q_PADDED_ROWS, H // GROUP, BLOCK), np.uint8)
             for h in range(NHEAD):
-                want[h * 2 * HD:h * 2 * HD + HD] = qb[h * HD:(h + 1) * HD]
-                want[h * 2 * HD + HD:(h + 1) * 2 * HD] = gb[h * HD:(h + 1) * HD]
-            np.testing.assert_array_equal(p.frac(f"blk.{l}.attn_q.weight"), want, l)
-            # row 128 is the first gate row, not the second query row
-            np.testing.assert_array_equal(p.frac(f"blk.{l}.attn_q.weight")[HD], gb[0])
+                dst = h * 4 * HD
+                want[dst:dst + HD] = qb[h * HD:(h + 1) * HD]
+                want[dst + 2 * HD:dst + 3 * HD] = gb[h * HD:(h + 1) * HD]
+            got = p.frac(f"blk.{l}.attn_q.weight")
+            np.testing.assert_array_equal(got, want)
+            got_values = MG.fracq4_values(got).reshape(Q_PADDED_ROWS, H)
+            q_values = ref_values(*fx.frac_src[P + "self_attn.q_proj"])
+            g_values = ref_values(*fx.frac_src[P + "self_attn.gate_proj"])
+            zero = np.zeros((HD, H), np.float32)
+            for h in range(NHEAD):
+                dst = h * 4 * HD
+                np.testing.assert_array_equal(got_values[dst:dst + HD], q_values[h * HD:(h + 1) * HD])
+                np.testing.assert_array_equal(got_values[dst + HD:dst + 2 * HD], zero)
+                np.testing.assert_array_equal(got_values[dst + 2 * HD:dst + 3 * HD],
+                                              g_values[h * HD:(h + 1) * HD])
+                np.testing.assert_array_equal(got_values[dst + 3 * HD:dst + 4 * HD], zero)
 
-    def test_q_k_rows_are_not_reordered(self):
-        """k, v, output and the FFN rows land in the release's order, row for row."""
+    def test_k_v_rows_are_padded_per_head(self):
+        """Each KV head keeps its 128 source rows and appends 128 all-zero FRACQ4 rows."""
         fx, p = self.fx, self.p
         for l in range(LAYERS):
             P = f"model.language_model.layers.{l}."
-            for gname, src in (("attn_k.weight", "self_attn.k_proj"), ("attn_v.weight", "self_attn.v_proj"),
-                               ("attn_output.weight", "self_attn.o_proj"), ("ffn_gate.weight", "mlp.gate_proj"),
-                               ("ffn_up.weight", "mlp.up_proj"), ("ffn_down.weight", "mlp.down_proj")):
+            for gname, src in (("attn_k.weight", "self_attn.k_proj"), ("attn_v.weight", "self_attn.v_proj")):
+                source = ref_blocks(*fx.frac_src[P + src])
+                want = np.zeros((KV_PADDED_ROWS, H // GROUP, BLOCK), np.uint8)
+                for h in range(NKV):
+                    dst = h * 2 * HD
+                    want[dst:dst + HD] = source[h * HD:(h + 1) * HD]
+                got = p.frac(f"blk.{l}.{gname}")
+                np.testing.assert_array_equal(got, want)
+                got_values = MG.fracq4_values(got).reshape(KV_PADDED_ROWS, H)
+                source_values = ref_values(*fx.frac_src[P + src])
+                zero = np.zeros((HD, H), np.float32)
+                for h in range(NKV):
+                    dst = h * 2 * HD
+                    np.testing.assert_array_equal(got_values[dst:dst + HD], source_values[h * HD:(h + 1) * HD])
+                    np.testing.assert_array_equal(got_values[dst + HD:dst + 2 * HD], zero)
+
+    def test_o_proj_splits_heads_and_preserves_values(self):
+        """Each source group becomes two head groups; only the original 128 columns retain codes."""
+        fx, p = self.fx, self.p
+        for l in (0, 3):
+            P = f"model.language_model.layers.{l}."
+            source_blocks = ref_blocks(*fx.frac_src[P + "self_attn.o_proj"])
+            got = p.frac(f"blk.{l}.attn_output.weight")
+            self.assertEqual(got.shape, (H, O_PADDED_COLS // GROUP, BLOCK))
+            values = MG.fracq4_values(got).reshape(H, O_PADDED_COLS)
+            source_values = ref_values(*fx.frac_src[P + "self_attn.o_proj"]).reshape(H, NHEAD, HD)
+            zero_codes = np.zeros((H, 64), np.uint8)
+            for h in range(NHEAD):
+                source_group = h // 2
+                # A 128-value half is 64 packed code bytes; the second head's half moves to the first half.
+                even = source_blocks[:, source_group, 4:68]
+                odd = source_blocks[:, source_group, 68:132]
+                expected = even if h % 2 == 0 else odd
+                np.testing.assert_array_equal(got[:, h, 4:68], expected)
+                np.testing.assert_array_equal(got[:, h, 68:], zero_codes)
+                np.testing.assert_array_equal(got[:, h, :4], source_blocks[:, source_group, :4])
+                np.testing.assert_array_equal(values[:, h * PADDED_HD:h * PADDED_HD + HD], source_values[:, h, :])
+
+    def test_ffn_rows_are_not_reordered(self):
+        """The unpadded FFN rows land in the release's order, row for row."""
+        fx, p = self.fx, self.p
+        for l in range(LAYERS):
+            P = f"model.language_model.layers.{l}."
+            for gname, src in (("ffn_gate.weight", "mlp.gate_proj"), ("ffn_up.weight", "mlp.up_proj"),
+                               ("ffn_down.weight", "mlp.down_proj")):
                 want = ref_blocks(*fx.frac_src[P + src])
                 got = p.frac(f"blk.{l}.{gname}")
                 self.assertEqual(got.shape, want.shape, (l, gname))
                 for r in range(want.shape[0]):
-                    np.testing.assert_array_equal(got[r], want[r], (l, gname, r))
+                    np.testing.assert_array_equal(got[r], want[r])
 
     def test_token_embd_dequantized_to_bf16(self):
         codes, scale, offset = self.fx.frac_src["model.language_model.embed_tokens"]
@@ -401,10 +456,16 @@ class MuseGlimmerInt4Test(unittest.TestCase):
 
     def test_synthesized_q_k_norms(self):
         p = self.p
+        want_q = np.zeros(PADDED_HD, np.float32)
+        want_q[:HD] = np.float32(3.87 / np.sqrt(2.0))
+        want_k = np.zeros(PADDED_HD, np.float32)
+        want_k[:HD] = 1.0
         for l in range(LAYERS):
-            np.testing.assert_array_equal(p.f32(f"blk.{l}.attn_q_norm.weight"),
-                                          np.full(HD, np.float32(3.87)))
-            np.testing.assert_array_equal(p.f32(f"blk.{l}.attn_k_norm.weight"), np.full(HD, np.float32(1.0)))
+            np.testing.assert_array_equal(p.f32(f"blk.{l}.attn_q_norm.weight"), want_q)
+            np.testing.assert_array_equal(p.f32(f"blk.{l}.attn_k_norm.weight"), want_k)
+        for l in range(len(TARGETS)):
+            self.assertEqual(p.meta["tensors"][f"dflash.blk.{l}.attn_q_norm.weight"]["shape"], [HD])
+            self.assertEqual(p.meta["tensors"][f"dflash.blk.{l}.attn_k_norm.weight"]["shape"], [HD])
 
     # ---- the assistant
     def test_assistant_fc_split(self):
@@ -468,7 +529,8 @@ class MuseGlimmerInt4Test(unittest.TestCase):
             "general.architecture": "museglimmer", "general.license": "apache-2.0",
             A + "block_count": LAYERS, A + "context_length": 4096, A + "embedding_length": H,
             A + "feed_forward_length": FF, A + "attention.head_count": NHEAD,
-            A + "attention.head_count_kv": NKV, A + "attention.key_length": HD,
+            A + "attention.head_count_kv": NKV, A + "attention.key_length": PADDED_HD,
+            A + "attention.original_head_dim": HD, A + "rope.dimension_count": HD,
             A + "attention.sliding_window": 2048,
             A + "attention.sliding_window_pattern": [1, 1, 1, 0],
             A + "attention.layer_norm_rms_epsilon": 1e-5, A + "attention.post_norm_epsilon": 1e-8,

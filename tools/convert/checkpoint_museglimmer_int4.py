@@ -13,11 +13,13 @@ weights dequantize bit for bit to the trained values.
                         token_embd.weight BF16 (the INT4 embedding dequantized once, streamed), output.weight
                         FRACQ4, output_norm.weight F32 (no "+1")
                         per layer: the four norms F32 with the "+1" folded in (input, post-attention block output,
-                        pre-feedforward, post-feedforward block output), attn_q_norm F32 the constant qk_scale_factor
-                        and attn_k_norm F32 1.0 (the release has no q / k norms), attn_q FRACQ4 made by interleaving
-                        per head each query head's 128 rows then its gate head's 128 rows (the per-head query | gate
-                        layout), attn_k / attn_v / attn_output / ffn_gate / ffn_up / ffn_down FRACQ4 as stored (q and
-                        k rows are NOT reordered)
+                        pre-feedforward, post-feedforward block output), attn_q_norm F32 [qk_scale_factor / sqrt(2),
+                        0 ...] and attn_k_norm F32 [1.0 ..., 0 ...] (both 256 wide; the release has no q / k norms),
+                        attn_q FRACQ4 per head [query 128, zero 128, gate 128, zero 128], attn_k / attn_v with each
+                        head's 128 source rows followed by 128 zero rows, and attn_output FRACQ4 with each source group
+                        split into two 256-value head groups (the original 128 codes in the first half, zero code bytes
+                        in the padded half).  FFN projections remain as stored; metadata uses key_length 256,
+                        original_head_dim 128 and rope.dimension_count 128
   dflash.*            with --drafter, the assistant: fc.weight split into one FRACQ4 [H][H] block per target layer,
                         the norms F32 (no "+1"), the projections FRACQ4 as stored, the convolutions' base kernels F32
                         and their kernel projections Q8_0, the selector BF16
@@ -54,6 +56,7 @@ TYPE_ID = {"F32": 0, "F16": 1, "Q8_0": 8, "BF16": 30, "FRACQ4": 47}
 
 # what the release fixes; a config that differs is refused rather than converted to something else
 HEAD_DIM = 128
+PADDED_HEAD_DIM = 2 * HEAD_DIM  # the dense stack's 256-wide padded attention geometry
 RMS_EPS = 1e-5
 POST_NORM_EPS = 1e-8
 QK_SCALE = 3.87
@@ -135,6 +138,45 @@ def _pack_job(src, r0, nrows, c0, c1, g0, g1) -> np.ndarray:
     return blk
 
 
+def zero_fracq4_blocks(rows: int, groups: int) -> np.ndarray:
+    """All-zero FRACQ4 blocks: zero FP16 scale and offset bits, and zero code bytes."""
+    return np.zeros((rows, groups, BLOCK), dtype=np.uint8)
+
+
+def _q_padded_job(qsrc, gsrc, h0: int, h1: int, hd: int) -> np.ndarray:
+    """Q/gate rows as [query, zero, gate, zero] per head, preserving source blocks."""
+    groups = qsrc[6]
+    out = zero_fracq4_blocks((h1 - h0) * 4 * hd, groups)
+    for h in range(h0, h1):
+        dst = (h - h0) * 4 * hd
+        out[dst:dst + hd] = _pack_job(qsrc, hd * h, hd, 0, qsrc[5], 0, groups)
+        out[dst + 2 * hd:dst + 3 * hd] = _pack_job(gsrc, hd * h, hd, 0, gsrc[5], 0, groups)
+    return out
+
+
+def _pad_rows_job(src, h0: int, h1: int, hd: int) -> np.ndarray:
+    """Append an all-zero hd-row block after each source head's hd rows."""
+    groups = src[6]
+    out = zero_fracq4_blocks((h1 - h0) * 2 * hd, groups)
+    for h in range(h0, h1):
+        dst = (h - h0) * 2 * hd
+        out[dst:dst + hd] = _pack_job(src, hd * h, hd, 0, src[5], 0, groups)
+    return out
+
+
+def _pad_o_job(src, r0: int, nrows: int) -> np.ndarray:
+    """Split each two-head source group into two padded 256-value head groups."""
+    source = _pack_job(src, r0, nrows, 0, src[5], 0, src[6])
+    out = zero_fracq4_blocks(nrows, 2 * src[6])
+    # Both new groups retain the source scale/offset.  The first 64 code bytes hold
+    # 128 values; the second 64 stay zero for the padded input columns.
+    out[:, 0::2, :4] = source[:, :, :4]
+    out[:, 1::2, :4] = source[:, :, :4]
+    out[:, 0::2, 4:68] = source[:, :, 4:68]
+    out[:, 1::2, 4:68] = source[:, :, 68:132]
+    return out
+
+
 def _emb_job(src, r0, nrows):
     """`src`'s embedding rows dequantized once to BF16 bits."""
     path, p_off, s_off, o_off, rows, half, g = src
@@ -160,11 +202,15 @@ def _job(args):
     if op == "frac":
         _, src, r0, nrows, c0, c1, g0, g1 = args
         return _pack_job(src, r0, nrows, c0, c1, g0, g1).tobytes()
-    if op == "q":       # q_proj | gate_proj interleaved per head: head h's query rows then its gate rows
+    if op == "q":       # per head: query rows, zero rows, gate rows, zero rows
         _, qsrc, gsrc, h0, h1, hd = args
-        q = _pack_job(qsrc, hd * h0, hd * (h1 - h0), 0, qsrc[5], 0, qsrc[6]).reshape(h1 - h0, hd, -1)
-        g = _pack_job(gsrc, hd * h0, hd * (h1 - h0), 0, gsrc[5], 0, gsrc[6]).reshape(h1 - h0, hd, -1)
-        return np.stack((q, g), axis=1).reshape((h1 - h0) * 2 * hd, -1).tobytes()
+        return _q_padded_job(qsrc, gsrc, h0, h1, hd).tobytes()
+    if op == "pad_rows":
+        _, src, h0, h1, hd = args
+        return _pad_rows_job(src, h0, h1, hd).tobytes()
+    if op == "pad_o":
+        _, src, r0, nrows = args
+        return _pad_o_job(src, r0, nrows).tobytes()
     if op == "emb":
         _, src, r0, nrows = args
         return _emb_job(src, r0, nrows)
@@ -278,6 +324,9 @@ class Plan:
         H, FF, L = self.dims["hidden"], self.dims["ff"], self.dims["layers"]
         n_head, n_kv, V = self.dims["n_head"], self.dims["n_kv"], self.dims["vocab"]
         q_rows, k_rows = n_head * HEAD_DIM, n_kv * HEAD_DIM
+        q_out_rows = n_head * 2 * PADDED_HEAD_DIM
+        kv_out_rows = n_kv * PADDED_HEAD_DIM
+        o_out_cols = n_head * PADDED_HEAD_DIM
         self.tensors: dict[str, Tensor] = {}
         missing: list[str] = []
 
@@ -316,6 +365,10 @@ class Plan:
         e = ent(P + "norm.weight", "BF16", (H,))
         add("output_norm.weight", "F32", (H,), "f32", src=(P + "norm.weight",) if e else ())
 
+        q_norm = np.zeros(PADDED_HEAD_DIM, np.float32)
+        q_norm[:HEAD_DIM] = np.float32(self.dims["qk"] / np.sqrt(2.0))
+        k_norm = np.zeros(PADDED_HEAD_DIM, np.float32)
+        k_norm[:HEAD_DIM] = 1.0
         for l in range(L):
             p = f"{P}layers.{l}."
             for src_name, gname in (("input_layernorm.weight", "attn_norm.weight"),
@@ -324,20 +377,23 @@ class Plan:
                                     ("post_feedforward_layernorm.weight", "post_ffw_norm.weight")):
                 e = ent(p + src_name, "BF16", (H,))
                 add(f"blk.{l}.{gname}", "F32", (H,), "f32", src=(p + src_name,) if e else (), plus1=True)
-            add(f"blk.{l}.attn_q_norm.weight", "F32", (HEAD_DIM,), "const", value=self.dims["qk"])
-            add(f"blk.{l}.attn_k_norm.weight", "F32", (HEAD_DIM,), "const", value=1.0)
-            # attn_q: q_proj | gate_proj interleaved per head, each source row's blocks preserved
+            add(f"blk.{l}.attn_q_norm.weight", "F32", (PADDED_HEAD_DIM,), "const", value=q_norm)
+            add(f"blk.{l}.attn_k_norm.weight", "F32", (PADDED_HEAD_DIM,), "const", value=k_norm)
+            # attn_q: per head query[128], zero[128], gate[128], zero[128]
             qs = frac_src(p + "self_attn.q_proj", q_rows, H)
             gs = frac_src(p + "self_attn.gate_proj", q_rows, H)
             if qs and gs:
-                add(f"blk.{l}.attn_q.weight", "FRACQ4", (H, 2 * q_rows), "q", src=(qs, gs))
-            # the rest as stored: q and k rows stay in the release's half-split order
+                add(f"blk.{l}.attn_q.weight", "FRACQ4", (H, q_out_rows), "q", src=(qs, gs))
+            # K/V: each head's source rows followed by an all-zero head
             src = frac_src(p + "self_attn.k_proj", k_rows, H)
-            add(f"blk.{l}.attn_k.weight", "FRACQ4", (H, k_rows), "frac" if src else "const", src=(src,) if src else ())
+            add(f"blk.{l}.attn_k.weight", "FRACQ4", (H, kv_out_rows), "pad_rows" if src else "const",
+                src=(src,) if src else ())
             src = frac_src(p + "self_attn.v_proj", k_rows, H)
-            add(f"blk.{l}.attn_v.weight", "FRACQ4", (H, k_rows), "frac" if src else "const", src=(src,) if src else ())
+            add(f"blk.{l}.attn_v.weight", "FRACQ4", (H, kv_out_rows), "pad_rows" if src else "const",
+                src=(src,) if src else ())
+            # O: split each source group into two padded head groups
             src = frac_src(p + "self_attn.o_proj", H, q_rows)
-            add(f"blk.{l}.attn_output.weight", "FRACQ4", (q_rows, H), "frac" if src else "const",
+            add(f"blk.{l}.attn_output.weight", "FRACQ4", (o_out_cols, H), "pad_o" if src else "const",
                 src=(src,) if src else ())
             for hf, gname in (("gate_proj", "ffn_gate.weight"), ("up_proj", "ffn_up.weight")):
                 src = frac_src(p + f"mlp.{hf}", FF, H)
@@ -373,7 +429,12 @@ class Plan:
     def float_bytes(self, name) -> bytes:
         t = self.tensors[name]
         if t.op == "const":
-            return np.full(t.ne[0], t.value, np.float32).astype("<f4").tobytes()
+            value = np.asarray(t.value, dtype=np.float32)
+            if value.ndim == 0:
+                value = np.full(t.ne[0], value, dtype=np.float32)
+            if value.shape != (t.ne[0],):
+                raise S.ConvertError(f"{name}: constant has shape {value.shape}, expected {(t.ne[0],)}")
+            return np.ascontiguousarray(value, dtype="<f4").tobytes()
         x = self.ck.values(t.src[0])
         if t.plus1:
             x = x + np.float32(1)
@@ -388,10 +449,28 @@ class Plan:
             qsrc, gsrc = t.src
             ne0, ne1 = t.ne
             hd = HEAD_DIM
-            step = _rows_for(2 * hd * (ne0 // GROUP) * BLOCK)
-            for h0 in range(0, ne1 // (2 * hd), step):
-                h1 = min(ne1 // (2 * hd), h0 + step)
+            n_heads = ne1 // (4 * hd)
+            step = _rows_for(4 * hd * (ne0 // GROUP) * BLOCK)
+            for h0 in range(0, n_heads, step):
+                h1 = min(n_heads, h0 + step)
                 yield ("q", qsrc, gsrc, h0, h1, hd)
+            return
+        if t.op == "pad_rows":
+            src = t.src[0]
+            ne0, ne1 = t.ne
+            hd = HEAD_DIM
+            n_heads = ne1 // (2 * hd)
+            step = _rows_for(2 * hd * (ne0 // GROUP) * BLOCK)
+            for h0 in range(0, n_heads, step):
+                h1 = min(n_heads, h0 + step)
+                yield ("pad_rows", src, h0, h1, hd)
+            return
+        if t.op == "pad_o":
+            src = t.src[0]
+            ne0, ne1 = t.ne
+            step = _rows_for((ne0 // GROUP) * BLOCK)
+            for r in range(0, ne1, step):
+                yield ("pad_o", src, r, min(step, ne1 - r))
             return
         if t.op == "emb":
             src = t.src[0]
@@ -433,7 +512,9 @@ def model_kv(ck: C.Checkpoint, name: str | None) -> dict:
         A + "feed_forward_length": int(tc["intermediate_size"]),
         A + "attention.head_count": int(tc["num_attention_heads"]),
         A + "attention.head_count_kv": int(tc["num_key_value_heads"]),
-        A + "attention.key_length": HEAD_DIM,
+        A + "attention.key_length": PADDED_HEAD_DIM,
+        A + "attention.original_head_dim": HEAD_DIM,
+        A + "rope.dimension_count": HEAD_DIM,
         A + "attention.sliding_window": int(tc["sliding_window"]),
         A + "attention.sliding_window_pattern": [1 if k == "sliding_attention" else 0 for k in kinds],
         A + "attention.layer_norm_rms_epsilon": float(tc["rms_norm_eps"]),
@@ -683,7 +764,7 @@ def build(a, Job, fingerprint, die) -> None:
             t = time.time()
             parts, names = [], []
             for n, info in plan.tensors.items():
-                if info.op in ("frac", "q", "emb", "q8"):
+                if info.op in ("frac", "q", "pad_rows", "pad_o", "emb", "q8"):
                     parts.append(Stream(info.expected_bytes(), plan.chunks(n, pool)))
                 elif info.op == "bf16":
                     parts.append(info.file)
@@ -722,13 +803,16 @@ def build(a, Job, fingerprint, die) -> None:
                     "dir": pathlib.Path(a.checkpoint).name,
                     "config_sha256": hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest(),
                     "fracq4": "FRACQ4 (type 47): per 256-value group, 132 bytes = FP16 scale, FP16 offset, 128 code "
-                              "bytes (byte i holds column 2i in its low nibble and 2i+1 in its high); codes, scales "
-                              "and offsets kept as stored, not requantized; a value is (code + offset) * scale in "
-                              "FP32, then BF16",
+                              "bytes (byte i holds column 2i in its low nibble and 2i+1 in its high); source codes, "
+                              "scales and offsets are preserved without requantizing; attention padding adds zero "
+                              "blocks and splits O-projection groups; a value is (code + offset) * scale in FP32, "
+                              "then BF16",
                     "token_embd.weight": "the INT4 embedding dequantized once to BF16 (nearest even)",
-                    "attn_q.weight": "q_proj and gate_proj interleaved per head: head h's 128 query rows then its "
-                                     "128 gate rows; q and k rows otherwise in the release's half-split order",
-                    "transforms": {"id": "as stored", "norm": "1.0 + value", "raw": "BF16 to F32",
+                    "attn_q.weight": "per head: 128 query rows, 128 zero rows, 128 gate rows, 128 zero rows; "
+                                     "K/V append 128 zero rows per head; O splits each source group into two "
+                                     "256-value head groups with zero code bytes in the padded half",
+                    "transforms": {"id": "source order preserved; attention padding transforms described above",
+                                   "norm": "1.0 + value", "raw": "BF16 to F32",
                                    "q8_0": "ggml reference rounding"},
                 },
             }
