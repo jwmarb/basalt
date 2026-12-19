@@ -6,6 +6,8 @@ refuses one with a flipped byte."""
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import json
 import multiprocessing
 import pathlib
@@ -26,7 +28,7 @@ sys.path.insert(0, str(HERE.parent))
 import checkpoint_experts as E  # noqa: E402
 import checkpoint_mistral5 as M  # noqa: E402
 import model_sections as S  # noqa: E402
-from model_file import ModelFile  # noqa: E402
+from model_file import ENTRY, HEADER, ModelFile  # noqa: E402
 import verify_mistral5 as V  # noqa: E402
 from test_checkpoint import needs_regex  # noqa: E402
 
@@ -116,8 +118,38 @@ def forward_nvfp4(codes: np.ndarray, scales: np.ndarray):
 def _ck_array(ck, name):
     _, _, dt, shape, _ = ck.t[name]
     raw = ck.raw(name)
-    dtd = {"BF16": "<u2", "F32": "<f4", "U8": np.uint8}[dt]
+    dtd = {"BF16": "<u2", "F32": "<f4", "U8": np.uint8, "F8_E4M3": np.uint8}[dt]
     return np.frombuffer(raw, dtype=dtd).reshape(shape).copy()
+
+
+def _rewrite_checkpoint(src: pathlib.Path, dest: pathlib.Path, edit_tensors=None, edit_params=None) -> None:
+    """Copy a synthetic checkpoint, optionally editing its tensor dict and params.json before writing it again."""
+    ck = M.Checkpoint(src)
+    tensors = {}
+    for name in ck.t:
+        _, _, dt, shape, _ = ck.t[name]
+        tensors[name] = (dt, _ck_array(ck, name).reshape(shape))
+    if edit_tensors is not None:
+        edit_tensors(tensors)
+    prm = ck.params
+    if edit_params is not None:
+        edit_params(prm)
+    names = sorted(tensors)
+    half = len(names) // 2
+    dest.mkdir(parents=True, exist_ok=True)
+    write_safetensors(dest / "consolidated-00001-of-00002.safetensors", {n: tensors[n] for n in names[:half]})
+    write_safetensors(dest / "consolidated-00002-of-00002.safetensors", {n: tensors[n] for n in names[half:]})
+    (dest / "params.json").write_text(json.dumps(prm))
+    shutil.copyfile(src / "tekken.json", dest / "tekken.json")
+
+
+def _copy_and_flip(src: pathlib.Path, dest: pathlib.Path, off: int, xor: int = 1) -> None:
+    shutil.copyfile(src, dest)
+    with open(dest, "r+b") as f:
+        f.seek(off)
+        b = f.read(1)
+        f.seek(off)
+        f.write(bytes([b[0] ^ xor]))
 
 
 def make_nvfp4_checkpoint(src: pathlib.Path, dest: pathlib.Path) -> None:
@@ -342,9 +374,28 @@ class TestNvfp4Inverse(unittest.TestCase):
             self.assertEqual(E.f32_pow2_exponent(np.float32(2.0 ** k)), k)
         for k in (-149, -140, -127):
             self.assertEqual(E.f32_pow2_exponent(np.float32(2.0 ** k)), k)
-        for bad in (0.0, -1.0, 3.0, np.float32(1.5), np.float32(np.inf), np.float32(np.nan)):
+        for bad in (0.0, -0.0, -1.0, 3.0, np.float32(1.5), np.float32(np.inf), np.float32(np.nan), 1e300):
             with self.assertRaises(S.ConvertError):
                 E.f32_pow2_exponent(bad)
+
+    def test_nvfp4_inverse_rejects_bad_inputs(self):
+        codes = np.zeros((2, 32), dtype=np.uint8)
+        _, scales4, scale2, _ = forward_nvfp4(codes, np.full((2, 2), 128, dtype=np.uint8))
+        for bad_codes in (codes.astype(np.int8), codes.astype(np.int16), codes.reshape(-1), codes.reshape(1, 2, -1)):
+            with self.assertRaises(S.ConvertError):
+                E.nvfp4_to_mxfp4(bad_codes, scales4, scale2)
+        with self.assertRaises(S.ConvertError):
+            E.nvfp4_to_mxfp4(np.zeros((2, 20), dtype=np.uint8), np.zeros((2, 3), dtype=np.uint8), scale2)
+        for bad_scales in (scales4.astype(np.int8), scales4[:, :2], np.zeros((2, 8), dtype=np.uint8),
+                           np.zeros((1, 4), dtype=np.uint8)):
+            with self.assertRaises(S.ConvertError):
+                E.nvfp4_to_mxfp4(codes, bad_scales, scale2)
+        # tiny subnormal weight_scale_2: 2^-140 gives emax -5
+        with self.assertRaises(S.ConvertError):
+            E.nvfp4_to_mxfp4(codes, scales4, np.float32(2.0 ** -140))
+        # too large for FP32: struct.pack OverflowError wrapped as ConvertError
+        with self.assertRaises(S.ConvertError):
+            E.nvfp4_to_mxfp4(codes, scales4, 1e300)
 
     def test_nvfp4_inverse_round_trip(self):
         rng = np.random.default_rng(11)
@@ -445,6 +496,20 @@ class TestNvfp4Checkpoint(unittest.TestCase):
         self.assertEqual(at, len(raw))
         return under_total, differing, first_non_under
 
+    def _nv_experts(self):
+        ck = M.Checkpoint(self.nvroot)
+        g = M.Geometry(ck.params)
+        return ck, g, M.Experts(ck, g)
+
+    def _first_block(self, under: bool) -> int:
+        at = 0
+        for *_, mask in self.masks:
+            hit = np.flatnonzero(mask if under else ~mask)
+            if hit.size:
+                return at + int(hit[0])
+            at += mask.size
+        raise AssertionError("no such block")
+
     def test_nvfp4_converts_and_verifies(self):
         self.assertEqual(self.rel_proc.returncode, 0, self.rel_proc.stdout + self.rel_proc.stderr)
         self.assertEqual(self.nv_proc.returncode, 0, self.nv_proc.stdout + self.nv_proc.stderr)
@@ -457,9 +522,11 @@ class TestNvfp4Checkpoint(unittest.TestCase):
                          "type 39; source blocks with E4M3 scale 0 are zero codes at UE8M0 127")
         under_total, _, _ = self._block_counts()
         self.assertGreater(under_total, 0)
+        self.assertIn(f"{under_total} underflow blocks", self.nv_proc.stdout)
         r = verify(self.nv_pack, self.nvroot)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("OK", r.stdout)
+        self.assertIn(f"{under_total} underflow blocks", r.stdout)
 
     def test_verify_release_cross_check(self):
         self.assertEqual(self.nv_proc.returncode, 0, self.nv_proc.stdout + self.nv_proc.stderr)
@@ -472,41 +539,166 @@ class TestNvfp4Checkpoint(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("OK", r.stdout)
         self.assertIn(f"{expected_under} underflow blocks, {expected_diff} differ from the release", r.stdout)
+        # convert.py --verify forwards --release-pack to the same cross-check
+        r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--verify", str(self.nv_pack),
+                            "--checkpoint", str(self.nvroot), "--release-pack", str(self.rel_pack),
+                            "--workers", "2"], capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"{expected_under} underflow blocks, {expected_diff} differ from the release", r.stdout)
         # --release-pack is refused for MXFP4 input
         r = subprocess.run([sys.executable, str(HERE / "verify_mistral5.py"), str(self.rel_pack),
                             "--checkpoint", str(self.release), "--release-pack", str(self.nv_pack),
                             "--workers", "2"], capture_output=True, text=True, check=False)
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         # direct cross-check reports the same counts
-        ck = M.Checkpoint(self.nvroot)
-        g = M.Geometry(ck.params)
-        experts = M.Experts(ck, g)
+        ck, g, experts = self._nv_experts()
         with multiprocessing.Pool(2) as pool:
             got = V.cross_check_release(ModelFile(str(self.nv_pack)), ModelFile(str(self.rel_pack)),
                                          ck, g, experts, pool)
         self.assertEqual(got, (expected_under, expected_diff))
         # a flipped non-underflow block fails the cross-check
         bad = pathlib.Path(self.td.name) / "flipped.basalt"
-        shutil.copyfile(self.nv_pack, bad)
         mf = ModelFile(str(self.nv_pack))
         off, _ = mf.section("experts")
-        with open(bad, "r+b") as f:
-            f.seek(off + first_non_under * 17 + 3)
-            b = f.read(1)
-            f.seek(off + first_non_under * 17 + 3)
-            f.write(bytes([b[0] ^ 1]))
+        _copy_and_flip(self.nv_pack, bad, off + first_non_under * 17 + 3)
         with multiprocessing.Pool(2) as pool:
             with self.assertRaises(S.ConvertError):
                 V.cross_check_release(ModelFile(str(bad)), ModelFile(str(self.rel_pack)), ck, g, experts, pool)
         # a release pack with a flipped non-underflow block makes verify fail the cross-check
         bad_rel = pathlib.Path(self.td.name) / "release-flipped.basalt"
-        shutil.copyfile(self.rel_pack, bad_rel)
-        with open(bad_rel, "r+b") as f:
-            f.seek(off + first_non_under * 17 + 3)
-            b = f.read(1)
-            f.seek(off + first_non_under * 17 + 3)
-            f.write(bytes([b[0] ^ 1]))
+        rel_off, _ = ModelFile(str(self.rel_pack)).section("experts")
+        _copy_and_flip(self.rel_pack, bad_rel, rel_off + first_non_under * 17 + 3)
         self.assertFalse(V.verify(str(self.nv_pack), str(self.nvroot), 2, str(bad_rel)))
+
+    def test_dialect_rejections_name_the_tensor(self):
+        rows, cols = 128, 64   # layers.1.experts.*.w1: ff_exp x latent
+        base = "layers.1.experts.0.w1"
+        mixed_base = "layers.1.experts.1.w1"
+
+        def mixed(t):
+            t[f"{mixed_base}.weight_scale"] = ("U8", np.zeros((rows, cols // 32), np.uint8))
+            del t[f"{mixed_base}.weight_scale_2"]
+
+        def s2_beside(t):
+            t[f"{base}.weight_scale"] = ("U8", np.zeros((rows, cols // 32), np.uint8))
+
+        def unknown_scale(t):
+            t[f"{base}.weight_scale"] = ("F32", np.zeros((rows, cols // 32), np.float32))
+
+        def missing_scale(t):
+            del t[f"{base}.weight_scale"]
+
+        cases = (
+            ("mixed", mixed, f"{mixed_base}.weight_scale"),
+            ("s2-beside-mxfp4", s2_beside, f"{base}.weight_scale_2"),
+            ("unknown-scale", unknown_scale, f"{base}.weight_scale"),
+            ("missing-scale", missing_scale, f"{base}.weight_scale"),
+        )
+        for label, edit, offending in cases:
+            with self.subTest(case=label):
+                dest = pathlib.Path(self.td.name) / f"dialect-{label}"
+                _rewrite_checkpoint(self.nvroot, dest, edit_tensors=edit)
+                ck = M.Checkpoint(dest)
+                with self.assertRaises(S.ConvertError) as cm:
+                    M.Experts(ck, M.Geometry(ck.params))
+                self.assertIn(offending, str(cm.exception))
+
+    def test_qformat_mismatch_warns_and_tensors_decide(self):
+        cases = ((self.release, "nvfp4", "mxfp4"), (self.nvroot, "mxfp4", "nvfp4"))
+        for i, (src, q, dialect) in enumerate(cases):
+            with self.subTest(src=src.name):
+                dest = pathlib.Path(self.td.name) / f"qformat-{i}"
+
+                def edit_params(prm, q=q):
+                    prm.setdefault("quantization", {})["routed_experts_qformat"] = q
+
+                _rewrite_checkpoint(src, dest, edit_params=edit_params)
+                ck = M.Checkpoint(dest)
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    got = M.Experts(ck, M.Geometry(ck.params)).dialect
+                self.assertEqual(got, dialect)
+                self.assertIn("warning:", err.getvalue())
+                self.assertIn(repr(q), err.getvalue())
+                self.assertIn(dialect, err.getvalue())
+
+    def test_cross_check_rejects_same_file_and_bad_release(self):
+        ck, g, experts = self._nv_experts()
+        nv = ModelFile(str(self.nv_pack))
+        td = pathlib.Path(self.td.name)
+        same_contents = td / "nv-copy-as-release.basalt"
+        shutil.copyfile(self.nv_pack, same_contents)
+        no_mxfp4 = td / "rel-no-mxfp4.basalt"
+        shutil.copyfile(self.rel_pack, no_mxfp4)
+        mf = ModelFile(str(self.rel_pack))
+        off, _ = mf.section("meta")
+        raw = mf.read("meta")
+        patched = raw.replace(b'"experts_mxfp4"', b'"experts_mxfpX"')
+        self.assertNotEqual(patched, raw)
+        self.assertEqual(len(patched), len(raw))
+        with open(no_mxfp4, "r+b") as f:
+            f.seek(off)
+            f.write(patched)
+        with multiprocessing.Pool(2) as pool:
+            for release in (same_contents, no_mxfp4):
+                with self.subTest(release=release.name):
+                    with self.assertRaises(S.ConvertError) as cm:
+                        V.cross_check_release(nv, ModelFile(str(release)), ck, g, experts, pool)
+                    self.assertIn("MXFP4 release pack", str(cm.exception))
+            with self.assertRaises(S.ConvertError) as cm:
+                V.cross_check_release(nv, ModelFile(str(self.nv_pack)), ck, g, experts, pool)
+            self.assertIn("same file", str(cm.exception))
+        with self.assertRaises(S.ConvertError):
+            V.verify(str(self.nv_pack), str(self.nvroot), 2, str(self.nv_pack))
+
+    def test_cross_check_rejects_corrupted_underflow_layout_and_sizes(self):
+        ck, g, experts = self._nv_experts()
+        td = pathlib.Path(self.td.name)
+        mf = ModelFile(str(self.nv_pack))
+        nv_off, _ = mf.section("experts")
+        # underflow convention violation: a non-zero code byte in a candidate underflow block
+        under_block = self._first_block(True)
+        bad_under = td / "underflow-corrupt.basalt"
+        _copy_and_flip(self.nv_pack, bad_under, nv_off + under_block * 17 + 3)
+        with multiprocessing.Pool(2) as pool:
+            with self.assertRaises(S.ConvertError) as cm:
+                V.cross_check_release(ModelFile(str(bad_under)), ModelFile(str(self.rel_pack)), ck, g, experts, pool)
+            self.assertIn("underflow block", str(cm.exception))
+        # layout mismatch
+        lay_off, _ = mf.section("experts.layout")
+        bad_layout = td / "layout-bad.basalt"
+        _copy_and_flip(self.nv_pack, bad_layout, lay_off + 1)
+        with multiprocessing.Pool(2) as pool:
+            with self.assertRaises(S.ConvertError) as cm:
+                V.cross_check_release(ModelFile(str(bad_layout)), ModelFile(str(self.rel_pack)), ck, g, experts, pool)
+            self.assertIn("experts.layout differs", str(cm.exception))
+        # experts section size mismatch (patch the header entry's bytes field)
+        bad_size = td / "size-bad.basalt"
+        shutil.copyfile(self.nv_pack, bad_size)
+        i = mf.names().index("experts")
+        new_size = mf.section("experts")[1] - 17
+        with open(bad_size, "r+b") as f:
+            f.seek(HEADER.size + i * ENTRY.size + 72)
+            f.write(struct.pack("<Q", new_size))
+        with multiprocessing.Pool(2) as pool:
+            with self.assertRaises(S.ConvertError) as cm:
+                V.cross_check_release(ModelFile(str(bad_size)), ModelFile(str(self.rel_pack)), ck, g, experts, pool)
+            self.assertIn("experts sizes differ", str(cm.exception))
+        # candidate dialect is not NVFP4 (the CLI guard is separate)
+        rck = M.Checkpoint(self.release)
+        rg = M.Geometry(rck.params)
+        rex = M.Experts(rck, rg)
+        with multiprocessing.Pool(2) as pool:
+            with self.assertRaises(S.ConvertError) as cm:
+                V.cross_check_release(ModelFile(str(self.nv_pack)), ModelFile(str(self.rel_pack)), rck, rg, rex, pool)
+            self.assertIn("not MXFP4", str(cm.exception))
+        # candidate meta lacks experts_nvfp4 (a release pack as candidate, distinct file)
+        no_nv = td / "rel-as-candidate.basalt"
+        shutil.copyfile(self.rel_pack, no_nv)
+        with multiprocessing.Pool(2) as pool:
+            with self.assertRaises(S.ConvertError) as cm:
+                V.cross_check_release(ModelFile(str(no_nv)), ModelFile(str(self.rel_pack)), ck, g, experts, pool)
+            self.assertIn("not an NVFP4 checkpoint pack", str(cm.exception))
 
 if __name__ == "__main__":
     unittest.main()
