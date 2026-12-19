@@ -433,9 +433,10 @@ class MuseGlimmerInt4Test(unittest.TestCase):
                 for r in range(want.shape[0]):
                     np.testing.assert_array_equal(got[r], want[r])
 
-    def test_token_embd_dequantized_to_bf16(self):
+    def test_token_embd_dequantized_and_normed_to_bf16(self):
         codes, scale, offset = self.fx.frac_src["model.language_model.embed_tokens"]
-        want = bf16_bits(ref_values(codes, scale, offset))
+        raw = ref_values(codes, scale, offset)
+        want = bf16_bits(raw / np.sqrt(np.mean(raw * raw, axis=1, keepdims=True) + np.float32(1e-5)))
         self.assertEqual(self.p.meta["tensors"]["token_embd.weight"]["type"], "BF16")
         np.testing.assert_array_equal(np.frombuffer(self.p.raw("token_embd.weight"), "<u2").reshape(VOCAB, H),
                                       want.reshape(VOCAB, H))

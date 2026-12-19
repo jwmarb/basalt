@@ -79,9 +79,10 @@ BF16_HD inline void pack_fracq4_block(const float* v, float scale, float offset,
     block[1] = (uint8_t) (s >> 8);
     block[2] = (uint8_t) (o & 0xFF);
     block[3] = (uint8_t) (o >> 8);
+    const float sd = f32_from_f16(s), od = f32_from_f16(o);
     for (int i = 0; i < kFracQ4Group / 2; ++i) {
-        int c0 = (int) std::nearbyintf(v[2 * i] / scale - offset);
-        int c1 = (int) std::nearbyintf(v[2 * i + 1] / scale - offset);
+        int c0 = (int) std::nearbyintf(v[2 * i] / sd - od);
+        int c1 = (int) std::nearbyintf(v[2 * i + 1] / sd - od);
         c0 = c0 < 0 ? 0 : (c0 > 15 ? 15 : c0);
         c1 = c1 < 0 ? 0 : (c1 > 15 ? 15 : c1);
         block[4 + i] = (uint8_t) (c0 | (c1 << 4));

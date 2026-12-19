@@ -178,7 +178,7 @@ def _pad_o_job(src, r0: int, nrows: int) -> np.ndarray:
 
 
 def _emb_job(src, r0, nrows):
-    """`src`'s embedding rows dequantized once to BF16 bits."""
+    """`src`'s embedding rows dequantized once, weightlessly RMS-normed, then BF16 bits."""
     path, p_off, s_off, o_off, rows, half, g = src
     pm = np.memmap(path, np.uint8, "r", offset=p_off, shape=(rows, half))
     sm = np.memmap(path, "<f2", "r", offset=s_off, shape=(rows, g))
@@ -187,6 +187,7 @@ def _emb_job(src, r0, nrows):
                        np.ascontiguousarray(om[r0:r0 + nrows]))
     if not np.isfinite(x).all():
         return "a non-finite value"
+    x = x * np.float32(1.0) / np.sqrt(np.mean(x * x, axis=1, keepdims=True) + np.float32(RMS_EPS))
     return f32_to_bf16_bits(x).tobytes()
 
 
