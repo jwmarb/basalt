@@ -34,6 +34,12 @@ python3 tools/convert/convert.py \
   the vision tower: BF16 as stored. Norms, convolutions, residual logits and router biases: F32.
 - The tokenizer (Tekken) and the model's settings come from `tekken.json` and `params.json`.
 
+The routed experts may also be built from primitive-ai's NVFP4 W4A16 repack
+(`NemoChonk-Nano-95B-A7B-Preview-NVFP4A16`) with the same converter command: its E2M1 codes, per-16 E4M3 scales and
+per-matrix FP32 scale are inverted bit-exact to the same native MXFP4 (type 39) `[up | down]` layout. Only blocks whose
+source E4M3 scale underflowed to 0 are lossy: they become zero codes at UE8M0 scale 127. The engine executes native type
+39 unchanged; there is no NVFP4 pack format or engine flag.
+
 ## Architecture
 
 The `mistral5` architecture (code in `src/models/mistral5`):
