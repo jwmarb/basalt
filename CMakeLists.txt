@@ -2695,6 +2695,25 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME fp8_a8_gemm_test COMMAND fp8_a8_gemm_test)
   set_tests_properties(fp8_a8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
+# FRACQ4 (Muse Glimmer INT4): the 4-bit block-float format's dequantizer and its W4A4 / W4A8 / FP16-baseline
+# products. The s4 mma is an sm_8x instruction; the source falls back to a scalar path on newer architectures.
+add_library(fracq4_kernels STATIC src/kernels/cuda/fracq4.cu)
+target_include_directories(fracq4_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(fracq4_kernels PUBLIC ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  # the three products against a double-precision dequantize-then-dot reference, batch and row-tiling independence,
+  # and the model shapes' microbenchmark; exit 77 without an sm_86 Ampere device
+  add_executable(fracq4_parity tests/kernels/fracq4_parity.cpp)
+  target_link_libraries(fracq4_parity PRIVATE fracq4_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME fracq4_parity COMMAND fracq4_parity)
+  set_tests_properties(fracq4_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the format's block layout and the reference dequantizers on the host (no device)
+  add_executable(fracq4_format_test tests/kernels/fracq4_format_test.cpp)
+  target_include_directories(fracq4_format_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(fracq4_format_test PRIVATE warnings)
+  basalt_cpu_test(NAME fracq4_format_test COMMAND fracq4_format_test)
+  set_tests_properties(fracq4_format_test PROPERTIES TIMEOUT 60)
+endif()
 # a decode window's products against FP8 and NVFP4 matrices (the NVFP4 codes convert with sm_120a instructions)
 add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu
                                src/kernels/cuda/window_gemm_nvfp4.cu)
