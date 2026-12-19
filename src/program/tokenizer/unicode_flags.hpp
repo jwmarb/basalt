@@ -39,6 +39,7 @@ uint32_t decode_cp(const uint8_t* s, size_t n, size_t i, size_t& len) {
 /// (undefined = 1), so "flags == 0" means out of range.
 const uint16_t* cpt_flag_table();
 
-/// Splits `text` (UTF-8) into the pieces the qwen35 pre-tokenizer yields and appends each piece's end byte offset.
+/// Splits `text` (UTF-8) into the pieces the shared o200k pre-tokenizer yields and appends each piece's end byte offset.
+void pretok_o200k(const char* text, size_t size, std::vector<size_t>& ends);
 
 }  // namespace basalt::program::tokenizer
