@@ -16,6 +16,7 @@
         [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint QWEN4_MOE_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint QWEN35_DIR --out MODEL.basalt [--drafter DFLASH2_DIR] [--head nvfp4] [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --checkpoint MUSEGLIMMER_DIR --out MODEL.basalt [--drafter ASSISTANT_DIR] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.basalt [--dflash2 DFLASH2_DIR] [--trunk bf16] [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --checkpoint ERNIE55_DIR --out MODEL.basalt [--name NAME] [--workers N] [--force]
     python3 tools/convert/convert.py --sections-from BASE.basalt --exl3 DIR --out MODEL.basalt [--dense-q8-0] [--ngram-from-base] \\
@@ -86,6 +87,15 @@ From a dense qwen35 NVFP4 checkpoint (no --sections-from; tools/convert/checkpoi
                      to NVFP4 (UE4M3 scale of least squared error per 16 values); a head already NVFP4 is kept
   --mlp-nvfp4        with a gemma4 checkpoint (tools/convert/checkpoint_gemma4.py): the MLP's projections rounded once to
                      NVFP4 planes, the attention's FP8 (a dense model too large for its card in FP8)
+
+From a Muse Glimmer 1.5 INT4 checkpoint (no --sections-from; tools/convert/checkpoint_museglimmer_int4.py)
+  --checkpoint DIR   meta-models/Muse-Glimmer-1.5-30B-INT4: the QAT fractional_q4 packed weights (weight_packed /
+                     weight_scale / weight_offset, group size 256) moved into FRACQ4 blocks (type 47) without
+                     requantizing, the INT4 embedding dequantized once to BF16, the four layer norms with Basalt's
+                     "+1", q_proj and gate_proj interleaved per head, the synthesized q / k norms; the vision tower
+                     is not converted. Tokenizer (the o200k split) and metadata from the checkpoint's files.
+  --drafter DIR      the release's assistant (Muse-Glimmer-1.5-30B-INT4/assistant, a DFlash2DraftModel in packed
+                     INT4), added as dflash.* tensors
 
 From an Inkling 2 checkpoint (no --sections-from; tools/convert/checkpoint_inkling2.py)
   --checkpoint DIR   Thinking Machines' Inkling 2 checkpoint (NVFP4 / MXFP8 experts, BF16 dense projections and vision
@@ -2200,6 +2210,13 @@ def main():
         if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
             import checkpoint_qwen35moe as M
             M.build(a, Job, fingerprint, die)
+            return
+        if checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
+            if a.head or a.dflash2 or a.trunk:
+                ap.error("--head, --dflash2 and --trunk go with other checkpoint types; a muse_glimmer checkpoint "
+                         "takes --drafter")
+            import checkpoint_museglimmer_int4 as MG
+            MG.build(a, Job, fingerprint, die)
             return
         import checkpoint_qwen35 as Q
         Q.build(a, Job, fingerprint, die)

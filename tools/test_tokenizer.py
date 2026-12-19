@@ -176,6 +176,30 @@ class PreTokenizer(unittest.TestCase):
         self.assertIn("CHATGLM4", cfg["pre_pattern_source"])
 
 
+class MuseGlimmerPreTokenizer(unittest.TestCase):
+    """`museglimmer` (Muse Glimmer 1.5) is the o200k split inkling2 runs, with ignore_merges: the release's
+    tokenizer.json sets it, and llama.cpp gives GPT4O the same."""
+
+    def test_the_split_is_inkling2s_and_merges_are_ignored(self):
+        tokens, merges, types = synthetic(CORPUS)
+        mg = T.Tokenizer(tokens, merges, types, pre="museglimmer")
+        ik = T.Tokenizer(tokens, merges, types, pre="inkling2")
+        self.assertTrue(mg.ignore_merges and ik.ignore_merges)
+        for s in CORPUS:
+            self.assertEqual(mg._split(s), ik._split(s), s[:30])
+
+    def test_a_pack_names_museglimmer(self):
+        tokens, merges, types = synthetic(CORPUS)
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,
+              "tokenizer.ggml.token_type": types, "tokenizer.ggml.pre": "museglimmer"}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["pre"], "museglimmer")
+        self.assertEqual(cfg["pre_patterns"], T.INKLING2_PATTERNS)
+        self.assertIn("GPT4O", cfg["pre_pattern_source"])
+
+
+
 class Qwen4PreTokenizer(unittest.TestCase):
     """`qwen4`: Qwen3.5's split with ignore_merges (the checkpoint is tiktoken-encoded). Compared with the `tokenizers` library, the
     reference of the checkpoint's own tokenizer.json, on a vocabulary that holds whole words its merges cannot build."""
