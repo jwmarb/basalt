@@ -195,10 +195,11 @@ void compact_tree_rec(float* dacc, int H, float* rec_h, float* rec_qkv, float* r
 
 /// Compact accepted tree KV cells (`pos0 + path.idx[k] -> pos0 + k`) across all attention layers in a single kernel launch.
 struct KvCompactPlan {
-    static constexpr int kMaxPlanes = 128;   // up to 32 attention layers x 4 planes (k, v, ks, vs)
+    static constexpr int kMaxPlanes = 256;   // up to 52 attention layers x 4 planes (k, v, ks, vs)
     uint8_t* ptr[kMaxPlanes];
     size_t stride[kMaxPlanes];
     uint32_t bytes[kMaxPlanes];
+    int64_t cap[kMaxPlanes];                 // sliding ring capacity (0: full linear cache)
     int n_planes;
 };
 void compact_tree_kv(const KvCompactPlan& plan, int64_t pos0, TreePath path, void* stream);

@@ -136,6 +136,7 @@ struct ChunkScratch {
     void* work = nullptr;
     float *qfull = nullptr, *k = nullptr, *v = nullptr, *qo = nullptr, *ao = nullptr, *ag = nullptr;
     float* attn_split = nullptr;                  // gqa_prompt_attn's key-split scratch (kAttnSplits splits)
+    float* attn = nullptr;                          // alias of attn_split for sliding prompt tiles
     float *g = nullptr, *u = nullptr, *h = nullptr;
     float *hn = nullptr, *cat = nullptr;          // the drafter's history: main's normed rows, its input rows
     float* dacc = nullptr;                        // the block drafter's projected features of the chunk's rows
@@ -200,6 +201,9 @@ public:
     int lb = 0, le = 0;                          // the layers this card runs: [lb, le)
     int n_gdn = 0, n_attn = 0;                   // the GDN and attention layers among them
     std::vector<int> gdn_index, attn_index;      // per layer: its index among the card's GDN or attention layers (-1)
+    std::vector<int> attn_layers;       // global layer index per local attention index
+    std::vector<int> attn_window;       // per local attention index: sliding window in tokens (0: full)
+    std::vector<int64_t> attn_cap;      // per local attention index: cache cells
     // the batch windows' graphs, one per composition (model/batch_driver.hpp captures them on one card; a layer split's
     // forward_batch keeps each card's here itself)
     model::BatchShared batch;

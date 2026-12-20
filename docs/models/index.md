@@ -32,3 +32,7 @@ answers and what it does not is on its [page](glm-5-3-flash.md), in
 [Not measured](glm-5-3-flash.md#not-measured) - including its number in the [BF16 gate](../precision/quality.md) next to
 the engine measured against llama.cpp over the same IQ1_S bytes, and what its expert tier does to the
 reproducibility of any measurement in this table.
+
+Muse Glimmer 1.5 30B INT4 (`museglimmer`) is a text-only dense model with a 1,048,576-token context,
+39 sliding-window-2048 layers and 13 global NoPE layers; it runs up to eight cards in split mode (two
+cards of prompt-stage peer mode up to the sliding-window ring limit). See its [guide](muse-glimmer.md).

@@ -7,18 +7,21 @@ at conversion time and is used by default when present (`--spec 16`).
 
 ## Context and hardware limits
 
-This MVP supports **text only** and `--max-context` up to **2048**. Larger requests are
-capped at 2048: the pack's sliding window is 2048, so within this cap the sliding and full-attention
-layers have the same visible history. The release's longer context and vision tower are not enabled.
-The model is intended for the native **sm_86 FRACQ4 INT4 kernels**.
+This build supports **text only** and the pack's **1,048,576-token** context (`--max-context` is
+clamped to the pack's `context_length`). The 52 attention layers use Muse's real per-layer attention
+pattern: 39 sliding-window layers with a 2,048-token window and RoPE, and 13 global full-attention
+layers without RoPE. Sliding layers keep ring caches (window plus one attention tile) instead of the
+full context, so long contexts only scale the 13 global layers' KV cache. The vision tower is not
+enabled. The model is intended for the native **sm_86 FRACQ4 INT4 kernels**.
 
 Two cards can run **peer** mode: the main card runs every layer and decodes, while the second reads
 the last layers of long prompts in **512-token chunks**. Peer mode requires a context greater than
 **1024 tokens** (two chunks); shorter reads stay on the main card. Up to **eight cards** can run
-**split** mode, dividing layers and their KV/state. Multi-GPU KV moves **fp16 and int8** cells only;
-`nvfp4` and `k8v5` remain single-card. The text-only and **direct/no-graph** behavior is unchanged:
-FRACQ4 products use stream-ordered scratch, so this adapter always takes the direct path and does not
-capture CUDA graphs for the model or its drafter.
+**split** mode, dividing layers and their KV/state. Sliding-window attention supports **fp16 and
+int8** KV only; `nvfp4` and `k8v5` are refused for Muse, and the shared KV pool is disabled in favor
+of per-layer caches. The text-only and **direct/no-graph** behavior is unchanged: FRACQ4 products use
+stream-ordered scratch, so this adapter always takes the direct path and does not capture CUDA graphs
+for the model or its drafter.
 
 ## Convert a pack
 
@@ -41,5 +44,6 @@ BF16 token embedding and the drafter's Q8_0 convolution projections are prepared
 the adapter reads that layout directly. No converter changes are needed for this adapter.
 
 Run the resulting pack with the usual command, for example `basalt serve PACK`, with one GPU, or select
-`gpu-mode peer` on two cards / `gpu-mode split` on up to eight. The context remains capped at 2048.
-Use `--spec 0` for plain decoding or the default `--spec 16` with the packed drafter.
+`gpu-mode peer` on two cards / `gpu-mode split` on up to eight. Use `--spec 0` for plain decoding or
+the default `--spec 16` with the packed drafter. Very long contexts make the 13 global layers' KV
+cache large; use `--kv int8` and a layer split to fit them across cards.

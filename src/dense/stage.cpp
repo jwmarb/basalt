@@ -271,7 +271,8 @@ bool Stage::open(Model& main, int d, int l, const Weights& w, bool split, std::s
             o.layer_begin = l;
             o.layer_end = layer_end;   // 0: through the last layer
         } else {
-            o.max_context = (int64_t) T;   // its decode scratch is never used: the stage reads prompt chunks only
+            o.max_context = std::any_of(g.layer_window.begin(), g.layer_window.end(), [](int w) { return w > 0; })
+                                ? main.o.max_context : (int64_t) T;
             o.prompt_chunk = (int) T;
             o.sessions = 1;
             o.spec = 0;

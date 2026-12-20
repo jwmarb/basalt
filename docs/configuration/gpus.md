@@ -112,7 +112,8 @@ or its room is gone) is refused too, with `use gpu 0`.
     chunk short enough to be read routed-only on a slower peer, and a prompt that arrives while other slots decode stay on the main
     card.
   - Muse Glimmer 1.5 uses two cards and 512-token prompt chunks. Peer mode requires `--max-context`
-    greater than 1,024 tokens; shorter reads stay on the main card.
+    greater than 1,024 tokens and at most the sliding window plus one attention tile (2,176 tokens);
+    shorter reads stay on the main card. Use `gpu-mode split` for the 1M context.
   - A peer's weights, prompt state and buffers go into its tier's last slots for the read, so outside a prompt decode does not change.
   - A loaded control vector is copied to every stage card.
 - **Per-operation splits (Flash-Next).** A peer whose memory is faster than the main card's takes a share of each GDN mixer and of the
@@ -155,7 +156,7 @@ model's experts or caches.
   split ([Hy4-flash](../models/hy4-flash.md#cards)).
 - **Qwen3.8-27B:** the output is the main card's alone to the bit ([27B](../models/qwen38-27b.md#cards)).
 - **Muse Glimmer 1.5:** up to eight cards divide its layers; output and drafter stay on the main card,
-  and multi-GPU KV is fp16/int8 only.
+  and multi-GPU KV is fp16/int8 only (sliding-window layers use per-layer ring caches; the shared KV pool is off).
 - **Inkling 2 Mini:** a split holds every expert of its layers on its card; it is slower than one card at the contexts where
   one card holds or copies back its experts ([Inkling](../models/inkling2.md#two-cards)).
 - A split costs a fixed part of a window per crossing: use it for a model or context that does not fit one card (or for Hy4-flash on

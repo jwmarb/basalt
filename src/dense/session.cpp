@@ -77,24 +77,33 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         st.gdn = st.gdn_first = st.arena.take<float>(ng * st.gdn_floats);
         st.gdn_alt = alt ? st.arena.take<float>(ng * st.gdn_floats) : nullptr;
     }
-    const size_t cells = (size_t) m.o.max_context * g.n_kv * g.head_dim;
-    // with K/V streaming each layer keeps its first `near` cells here and the rest in page-locked host memory
-    const int64_t near_cells = resident_cells(m.o.max_context, m.o.kv_resident);
-    const size_t n_near = (size_t) near_cells * g.n_kv * g.head_dim, n_far = cells - n_near;
+    const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
+    // Each attention layer has its own resident ring or streamed full cache.  Sliding layers keep their whole ring on the
+    // card; full layers keep the resident prefix and stream the rest from page-locked host memory.
+    std::vector<int64_t> near((size_t) m.n_attn), far((size_t) m.n_attn);
+    uint64_t host_bytes = 0;
+    for (int ai = 0; ai < m.n_attn; ++ai) {
+        const int64_t cap = m.attn_cap[(size_t) ai];
+        const int64_t window = m.attn_window[(size_t) ai];
+        int64_t n = window > 0 ? cap : resident_cells(m.o.max_context, m.o.kv_resident);
+        n = std::min(n, cap);
+        near[(size_t) ai] = n;
+        far[(size_t) ai] = cap - n;
+        host_bytes += (uint64_t) far[(size_t) ai] * kv_cell_bytes(g, m.o.kv_format());
+    }
     uint8_t* host = nullptr;
-    if (n_far > 0 && m.n_attn > 0) {
-        const uint64_t hb = session_host_bytes(g, m.o.max_context, m.o.kv_format(), m.o.kv_resident) / (uint64_t) g.attn_layers() * m.n_attn;
-        if (cudaHostAlloc(&st.far_host, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+    if (host_bytes > 0) {
+        if (cudaHostAlloc(&st.far_host, (size_t) host_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
             cudaGetLastError();
             st.far_host = nullptr;
-            err = m.o.arch + ": out of page-locked memory for the streamed K/V (" + std::to_string((unsigned long long) (hb >> 20)) +
+            err = m.o.arch + ": out of page-locked memory for the streamed K/V (" + std::to_string((unsigned long long) (host_bytes >> 20)) +
                   " MiB); raise --kv-resident or lower --max-context or --max-running";
             return false;
         }
         host = (uint8_t*) st.far_host;
     }
-    // the far cells of one layer, carved from the host block (device-mapped: the same address on the card)
-    const auto far_view = [&](kernels::KvFar& f) {
+    // The far cells of one layer, carved from the host block (device-mapped: the same address on the card).
+    const auto far_view = [&](kernels::KvFar& f, int64_t near_cells, size_t n_far) {
         f.at = near_cells;
         if (m.o.kv_int8) {
             f.q8.k = (int8_t*) host;
@@ -108,7 +117,6 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             host = (uint8_t*) (f.v + n_far);
         }
     };
-    const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
     // with the KV pool every per-position cache of the session shares one range of the whole context, a position's cells
     // side by side (core::PooledKv::add_cells), backed on demand (kv_back); the caches in the order the loop below takes them
     std::vector<void*> cells_at;
@@ -131,9 +139,10 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
         return cells_at[cell_next++];
     };
     for (int i = 0; i < m.n_attn; ++i) {
+        const int64_t near_cells = near[(size_t) i];
         kernels::KvInt8 q8;
         st.far_kv.emplace_back();
-        if (n_far > 0) far_view(st.far_kv.back());
+        if (far[(size_t) i] > 0) far_view(st.far_kv.back(), near_cells, (size_t) far[(size_t) i] * kv_row);
         if (m.o.kv_quantized()) {
             const bool f4 = m.o.kv_fp4;
             q8.fp4 = f4;
@@ -518,7 +527,8 @@ public:
 
     Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
         if (block_) {
-            if (m_.w.dflash.sel_u_scale != nullptr && st_.dtree != nullptr && st_.dgreedy) {
+            if (m_.w.dflash.sel_u_scale != nullptr && st_.dtree != nullptr && st_.dgreedy &&
+                !has_sliding_windows() && !m_.split) {
                 if (n_draft_ <= 0) {
                     n = 0;
                     has_tree_ = false;
@@ -632,7 +642,8 @@ public:
         if (!prepare_draw(r_draw, err)) return fail(err);
         if (use_tree) sampling_.row_offsets = st_.dtree->depth;
         if (drafter_) cudaMemcpyAsync(st_.win_tok, r.tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, st_.stream);
-        const bool check_tree = !use_tree && st_.dtree && T > 1 && core::exp_flag("dense-tree-check") > 0;
+        const bool check_tree = !use_tree && st_.dtree && T > 1 && core::exp_flag("dense-tree-check") > 0 &&
+                                !has_sliding_windows() && !m_.split;
         kernels::DraftTree chain{};
         if (check_tree) {
             chain.n_nodes = T;
@@ -701,35 +712,37 @@ public:
                 kernels::compact_tree_rec(st_.dacc, H, b.rec_h, b.rec_qkv, b.rec_gate, b.rec_beta, m_.n_gdn, m_.rows, C, HV, tp, s);
                 const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
                 kernels::KvCompactPlan plan{};
-                auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
+                auto add_plane = [&](void* ptr, size_t st_b, size_t nb, int64_t cap) {
                     if (plan.n_planes < kernels::KvCompactPlan::kMaxPlanes) {
                         const int idx = plan.n_planes++;
                         plan.ptr[idx] = (uint8_t*) ptr;
                         plan.stride[idx] = st_b;
                         plan.bytes[idx] = (uint32_t) nb;
+                        plan.cap[idx] = cap;
                     }
                 };
                 for (int ai = 0; ai < m_.n_attn; ++ai) {
+                    const int64_t ring_cap = m_.attn_window[(size_t) ai] > 0 ? m_.attn_cap[(size_t) ai] : 0;
                     if (m_.o.kv_quantized()) {
                         const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
                         const size_t cs = q8.cs;
                         if (q8.k8v5) {
                             const size_t kb = kernels::kv8_key_bytes(kv_row), vb = kernels::kv8_value_bytes(kv_row);
-                            add_plane(q8.k, cs ? cs : kb, kb);
-                            add_plane(q8.v, cs ? cs : vb, vb);
+                            add_plane(q8.k, cs ? cs : kb, kb, ring_cap);
+                            add_plane(q8.v, cs ? cs : vb, vb, ring_cap);
                         } else {
                             const size_t cb = kernels::kv_code_bytes(kv_row, q8.fp4);
                             const size_t sb = kernels::kv_scale_bytes(kv_row, q8.fp4);
-                            add_plane(q8.k, cs ? cs : cb, cb);
-                            add_plane(q8.v, cs ? cs : cb, cb);
-                            add_plane(q8.ks, cs ? cs : sb, sb);
-                            add_plane(q8.vs, cs ? cs : sb, sb);
+                            add_plane(q8.k, cs ? cs : cb, cb, ring_cap);
+                            add_plane(q8.v, cs ? cs : cb, cb, ring_cap);
+                            add_plane(q8.ks, cs ? cs : sb, sb, ring_cap);
+                            add_plane(q8.vs, cs ? cs : sb, sb, ring_cap);
                         }
                     } else {
                         const size_t rb = (size_t) kv_row * 2;
                         const size_t st_b = st_.pooled.stride() ? st_.pooled.stride() : rb;
-                        add_plane(st_.kc[(size_t) ai], st_b, rb);
-                        add_plane(st_.vc[(size_t) ai], st_b, rb);
+                        add_plane(st_.kc[(size_t) ai], st_b, rb, ring_cap);
+                        add_plane(st_.vc[(size_t) ai], st_b, rb, ring_cap);
                     }
                 }
                 kernels::compact_tree_kv(plan, r.pos, tp, s);
@@ -799,7 +812,8 @@ protected:
             return false;
         }
         batch_use_tree_ = has_tree_ && r.tree_accepted != nullptr && r.n_tokens >= 2 &&
-                          r.n_tokens <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0];
+                          r.n_tokens <= h_dtree_.n_nodes && r.tokens[0] == h_dtree_.tokens[0] &&
+                          !has_sliding_windows() && !m_.split;
         has_tree_ = false;
         model::DecodeRequest r_draw = r;
         if (batch_use_tree_) r_draw.drawn_drafts = false;
@@ -915,35 +929,37 @@ protected:
                                           b.rec_beta + r0v, m_.n_gdn, m_.rows, C, HV, tp, v.stream);
                 const uint64_t kv_row = (uint64_t) g_.n_kv * g_.head_dim;
                 kernels::KvCompactPlan plan{};
-                auto add_plane = [&](void* ptr, size_t st_b, size_t nb) {
+                auto add_plane = [&](void* ptr, size_t st_b, size_t nb, int64_t cap) {
                     if (plan.n_planes < kernels::KvCompactPlan::kMaxPlanes) {
                         const int idx = plan.n_planes++;
                         plan.ptr[idx] = (uint8_t*) ptr;
                         plan.stride[idx] = st_b;
                         plan.bytes[idx] = (uint32_t) nb;
+                        plan.cap[idx] = cap;
                     }
                 };
                 for (int ai = 0; ai < m_.n_attn; ++ai) {
+                    const int64_t ring_cap = m_.attn_window[(size_t) ai] > 0 ? m_.attn_cap[(size_t) ai] : 0;
                     if (m_.o.kv_quantized()) {
                         const kernels::KvInt8& q8 = st_.kq[(size_t) ai];
                         const size_t cs = q8.cs;
                         if (q8.k8v5) {
                             const size_t kb = kernels::kv8_key_bytes(kv_row), vb = kernels::kv8_value_bytes(kv_row);
-                            add_plane(q8.k, cs ? cs : kb, kb);
-                            add_plane(q8.v, cs ? cs : vb, vb);
+                            add_plane(q8.k, cs ? cs : kb, kb, ring_cap);
+                            add_plane(q8.v, cs ? cs : vb, vb, ring_cap);
                         } else {
                             const size_t cb = kernels::kv_code_bytes(kv_row, q8.fp4);
                             const size_t sb = kernels::kv_scale_bytes(kv_row, q8.fp4);
-                            add_plane(q8.k, cs ? cs : cb, cb);
-                            add_plane(q8.v, cs ? cs : cb, cb);
-                            add_plane(q8.ks, cs ? cs : sb, sb);
-                            add_plane(q8.vs, cs ? cs : sb, sb);
+                            add_plane(q8.k, cs ? cs : cb, cb, ring_cap);
+                            add_plane(q8.v, cs ? cs : cb, cb, ring_cap);
+                            add_plane(q8.ks, cs ? cs : sb, sb, ring_cap);
+                            add_plane(q8.vs, cs ? cs : sb, sb, ring_cap);
                         }
                     } else {
                         const size_t rb = (size_t) kv_row * 2;
                         const size_t st_b = st_.pooled.stride() ? st_.pooled.stride() : rb;
-                        add_plane(st_.kc[(size_t) ai], st_b, rb);
-                        add_plane(st_.vc[(size_t) ai], st_b, rb);
+                        add_plane(st_.kc[(size_t) ai], st_b, rb, ring_cap);
+                        add_plane(st_.vc[(size_t) ai], st_b, rb, ring_cap);
                     }
                 }
                 kernels::compact_tree_kv(plan, r.pos, tp, v.stream);
@@ -1075,11 +1091,52 @@ public:
     // conversation's.
     static constexpr size_t kHeadBytes = 4 * sizeof(int64_t);
     size_t block_ring_bytes() const { return (size_t) st_.dctx_cap * m_.w.dflash.n_kv * m_.w.dflash.head_dim * sizeof(uint16_t); }
+    bool has_sliding_windows() const {
+        for (const Model* c = &m_; c != nullptr; c = c->split_model)
+            for (int w : c->attn_window)
+                if (w > 0) return true;
+        return false;
+    }
+    static size_t card_ring_bytes(const Model& card) {
+        size_t n = 0;
+        for (size_t ai = 0; ai < card.attn_window.size(); ++ai)
+            if (card.attn_window[ai] > 0)
+                n += (size_t) card.attn_cap[ai] * kv_cell_bytes(card.g, card.o.kv_format());
+        return n;
+    }
+    static void add_ring_regions(const Model& card, const SessionState& ss, std::vector<core::DeviceRegion>& dst) {
+        const uint64_t kv_row = (uint64_t) card.g.n_kv * card.g.head_dim;
+        for (size_t ai = 0; ai < card.attn_window.size(); ++ai) {
+            if (card.attn_window[ai] <= 0) continue;
+            const size_t cap = (size_t) card.attn_cap[ai];
+            if (card.o.kv_quantized()) {
+                const kernels::KvInt8& q = ss.kq[ai];
+                if (card.o.kv_k8v5) {
+                    dst.push_back({q.k, cap * kernels::kv8_key_bytes(kv_row)});
+                    dst.push_back({q.v, cap * kernels::kv8_value_bytes(kv_row)});
+                } else {
+                    const size_t cb = kernels::kv_code_bytes(kv_row, card.o.kv_fp4);
+                    const size_t sb = kernels::kv_scale_bytes(kv_row, card.o.kv_fp4);
+                    dst.push_back({q.k, cap * cb});
+                    dst.push_back({q.v, cap * cb});
+                    dst.push_back({q.ks, cap * sb});
+                    dst.push_back({q.vs, cap * sb});
+                }
+            } else {
+                const size_t rb = (size_t) kv_row * 2;
+                dst.push_back({ss.kc[ai], cap * rb});
+                dst.push_back({ss.vc[ai], cap * rb});
+            }
+        }
+    }
     size_t running_bytes() const override {
-        size_t ng = (size_t) m_.n_gdn;
-        for (const Model* c = m_.split_model; c != nullptr; c = c->split_model) ng += (size_t) c->n_gdn;
+        size_t ng = (size_t) m_.n_gdn, rings = 0;
+        for (const Model* c = &m_; c != nullptr; c = c->split_model) {
+            if (c != &m_) ng += (size_t) c->n_gdn;
+            rings += card_ring_bytes(*c);
+        }
         return kHeadBytes + ng * st_.gdn_floats * 4 + (drafter_ ? (size_t) g_.n_embd * 4 : 0) +
-               (block_ ? st_.dk.size() * 2 * block_ring_bytes() : 0);
+               (block_ ? st_.dk.size() * 2 * block_ring_bytes() : 0) + rings;
     }
 
     Result running_state(int64_t pos, bool save, core::RunningState& s) override {
@@ -1100,22 +1157,25 @@ public:
                 s.regions.push_back({st_.dk[l], block_ring_bytes()});
                 s.regions.push_back({st_.dv[l], block_ring_bytes()});
             }
+        add_ring_regions(m_, st_, s.regions);
         s.stream = st_.stream;
         s.peer_regions.clear();
         s.further.clear();
         bool first_later = true;
         if (!each_later_card([&](Model& card, SessionState& ss, int dev) {
-            if (card.n_gdn == 0) return;
-            const core::DeviceRegion region{ss.gdn, (size_t) card.n_gdn * ss.gdn_floats * 4};
+            std::vector<core::DeviceRegion> regs;
+            if (card.n_gdn != 0) regs.push_back({ss.gdn, (size_t) card.n_gdn * ss.gdn_floats * 4});
+            add_ring_regions(card, ss, regs);
+            if (regs.empty()) return;
             if (first_later) {
-                s.peer_regions.push_back(region);
+                s.peer_regions = std::move(regs);
                 s.peer_stream = ss.stream;
                 s.peer_device = dev;
                 first_later = false;
                 return;
             }
             core::RunningState::LaterCard later;
-            later.regions.push_back(region);
+            later.regions = std::move(regs);
             later.stream = ss.stream;
             later.device = dev;
             s.further.push_back(std::move(later));
@@ -1205,17 +1265,22 @@ public:
     int64_t kv_bytes() const override { return st_.pooled.empty() ? -1 : (int64_t) st_.pooled.backing(); }
 
     size_t cells_bytes(int64_t positions) const override {
+        size_t full = 0;
+        for (const Model* c = &m_; c != nullptr; c = c->split_model)
+            for (int w : c->attn_window)
+                if (w == 0) ++full;
         const size_t main = m_.o.kv_k8v5 ? q_row() + v_row()
                           : m_.o.kv_int8 ? 2 * (q_row() + q_row() / q_per_scale())
                                          : 2 * row_bytes(false);
-        return (size_t) positions * (kv_layers() * main + (drafter_ ? 2 * row_bytes(false) : 0));
+        return (size_t) positions * (full * main + (drafter_ ? 2 * row_bytes(false) : 0));
     }
 
     Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": invalid cell count");
         if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
         kv.clear();
-        // a layer's array: its first `split` bytes on the card (`dev`, cells cs_now apart), the rest streamed (`far`, host memory)
+        // A layer's array: its first `split` bytes on the card (`dev`, cells cs_now apart), the rest streamed (`far`, host
+        // memory). Sliding-window rings travel in running_state(), not in these positional cell images.
         int64_t cs_now = 0;
         const auto down = [&](const void* dev, const void* far_buf, size_t split, core::ConversationBuffer& to, size_t bytes, size_t row) {
             to.resize_for_overwrite(bytes);
@@ -1225,38 +1290,68 @@ public:
                        (a == n || basalt::core::device_copy(p + a, (const uint8_t*) far_buf + (at + a - split), n - a, cudaMemcpyDefault) == cudaSuccess);
             });
         };
-        for (size_t i = 0; i < kv_layers() + (drafter_ ? 1 : 0); ++i) {
-            const bool mtp = i == kv_layers();
-            size_t j = i;
-            const SessionState& ls = mtp ? st_ : kv_state(j);
+        std::vector<const Model*> models;
+        std::vector<const SessionState*> states;
+        for (const Model* cm = &m_; ; cm = cm->split_model) {
+            models.push_back(cm);
+            const SessionState* cs = states.empty() ? &st_ : states.back()->peer.get();
+            states.push_back(cs);
+            if (!cm->split_model || !cs->peer) break;
+        }
+        for (size_t ci = 0; ci < models.size(); ++ci) {
+            const Model& card = *models[ci];
+            const SessionState& ls = *states[ci];
+            const Geometry& cg = card.g;
             const core::OnDevice on(ls.dev);
             cs_now = ls.pooled.stride();
-            const bool quant = !mtp && m_.o.kv_quantized();
-            const bool k5 = !mtp && m_.o.kv_k8v5;
+            const bool quant = card.o.kv_quantized();
+            const bool k5 = card.o.kv_k8v5;
+            const size_t kv_row = (size_t) cg.n_kv * cg.head_dim;
+            const size_t qrow = quant ? (k5 ? kernels::kv8_key_bytes(kv_row) : kernels::kv_code_bytes(kv_row, card.o.kv_fp4))
+                                      : row_bytes(false);
+            const size_t vrow = quant ? (k5 ? kernels::kv8_value_bytes(kv_row) : qrow) : row_bytes(false);
+            const size_t per_scale = card.o.kv_fp4 ? 8 : 32;
+            for (size_t ai = 0; ai < card.attn_layers.size(); ++ai) {
+                if (card.attn_window[ai] > 0) continue;
+                core::ConversationKv k;
+                k.format = quant ? (k5 ? 4 : card.o.kv_fp4 ? 3 : 2) : 1;
+                k.cells = positions;
+                k.heads = cg.n_kv;
+                k.head_dim = cg.head_dim;
+                k.page_size = 1;
+                const size_t rows = (size_t) positions * qrow;
+                const size_t vrows = (size_t) positions * vrow;
+                const kernels::KvFar f = ls.far_kv[ai];
+                const size_t split = (size_t) std::min<int64_t>(f.at, positions) * qrow;
+                const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * vrow;
+                bool ok;
+                if (quant) {
+                    const kernels::KvInt8& q = ls.kq[ai];
+                    ok = down(q.k, f.q8.k, split, k.k, rows, qrow) && down(q.v, f.q8.v, vsplit, k.v, vrows, vrow);
+                    if (ok && !k5)
+                        ok = down(q.ks, f.q8.ks, split / per_scale, k.k_scale, rows / per_scale, qrow / per_scale) &&
+                             down(q.vs, f.q8.vs, split / per_scale, k.v_scale, rows / per_scale, qrow / per_scale);
+                } else {
+                    ok = down(ls.kc[ai], f.k, split, k.k, rows, qrow) &&
+                         down(ls.vc[ai], f.v, split, k.v, vrows, vrow);
+                }
+                if (!ok) return fail("reading the KV cells back failed");
+                kv.push_back(std::move(k));
+            }
+        }
+        if (drafter_) {
+            const core::OnDevice on(st_.dev);
+            cs_now = st_.pooled.stride();
             core::ConversationKv k;
-            k.format = quant ? (k5 ? 4 : q_format()) : 1;
+            k.format = 1;
             k.cells = positions;
             k.heads = g_.n_kv;
             k.head_dim = g_.head_dim;
             k.page_size = 1;
-            const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
-            const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
-            const size_t row_one = quant ? q_row() : row_bytes(false);
-            const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
-            const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
-            const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
-            bool ok;
-            if (quant) {
-                const kernels::KvInt8& q = ls.kq[j];
-                ok = down(q.k, f.q8.k, split, k.k, rows, q_row()) && down(q.v, f.q8.v, vsplit, k.v, vrows, v_row());
-                if (ok && !k5)
-                    ok = down(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale(), q_row() / q_per_scale()) &&
-                         down(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale(), q_row() / q_per_scale());
-            } else {
-                ok = down(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows, row_bytes(false)) &&
-                     down(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows, row_bytes(false));
-            }
-            if (!ok) return fail("reading the KV cells back failed");
+            const size_t rows = (size_t) positions * row_bytes(false);
+            if (!down(st_.mtp_kc, nullptr, 0, k.k, rows, row_bytes(false)) ||
+                !down(st_.mtp_vc, nullptr, 0, k.v, rows, row_bytes(false)))
+                return fail("reading the KV cells back failed");
             kv.push_back(std::move(k));
         }
         return {};
@@ -1264,7 +1359,11 @@ public:
 
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
         if (!sync_chain(st_)) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
-        if (kv.size() != kv_layers() + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
+        size_t full = 0;
+        for (const Model* c = &m_; c != nullptr; c = c->split_model)
+            for (int w : c->attn_window)
+                if (w == 0) ++full;
+        if (kv.size() != full + (drafter_ ? 1 : 0)) return fail(m_.o.arch + ": a parked conversation has other caches");
         if (positions < 0 || positions > m_.o.max_context) return fail(m_.o.arch + ": a parked conversation is longer than the context");
         if (Result b = kv_back(positions); !b.ok()) return b;
         int64_t cs_now = 0;
@@ -1275,35 +1374,62 @@ public:
                        (a == n || basalt::core::device_copy((uint8_t*) far_buf + (at + a - split), p + a, n - a, cudaMemcpyDefault) == cudaSuccess);
             });
         };
-        for (size_t i = 0; i < kv.size(); ++i) {
-            const bool mtp = i == kv_layers();
-            size_t j = i;
-            const SessionState& ls = mtp ? st_ : kv_state(j);
+        std::vector<const Model*> models;
+        std::vector<const SessionState*> states;
+        for (const Model* cm = &m_; ; cm = cm->split_model) {
+            models.push_back(cm);
+            const SessionState* cs = states.empty() ? &st_ : states.back()->peer.get();
+            states.push_back(cs);
+            if (!cm->split_model || !cs->peer) break;
+        }
+        size_t i = 0;
+        for (size_t ci = 0; ci < models.size(); ++ci) {
+            const Model& card = *models[ci];
+            const SessionState& ls = *states[ci];
+            const Geometry& cg = card.g;
             const core::OnDevice on(ls.dev);
             cs_now = ls.pooled.stride();
-            const bool quant = !mtp && m_.o.kv_quantized();
-            const bool k5 = !mtp && m_.o.kv_k8v5;
-            const core::ConversationKv& k = kv[i];
-            if (k.format != (quant ? (k5 ? 4 : q_format()) : 1) || k.heads != g_.n_kv || k.head_dim != g_.head_dim)
-                return fail(m_.o.arch + ": a parked conversation has other caches");
-            const size_t rows = (size_t) positions * (quant ? q_row() : row_bytes(false));
-            const size_t vrows = (size_t) positions * (quant ? v_row() : row_bytes(false));
-            const size_t row_one = quant ? q_row() : row_bytes(false);
-            const kernels::KvFar f = mtp ? kernels::KvFar{} : ls.far_kv[j];
-            const size_t split = (size_t) std::min<int64_t>(f.at, positions) * row_one;
-            const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * (quant ? v_row() : row_bytes(false));
-            bool ok;
-            if (quant) {
-                const kernels::KvInt8& q = ls.kq[j];
-                ok = up(q.k, f.q8.k, split, k.k, rows, q_row()) && up(q.v, f.q8.v, vsplit, k.v, vrows, v_row());
-                if (ok && !k5)
-                    ok = up(q.ks, f.q8.ks, split / q_per_scale(), k.k_scale, rows / q_per_scale(), q_row() / q_per_scale()) &&
-                         up(q.vs, f.q8.vs, split / q_per_scale(), k.v_scale, rows / q_per_scale(), q_row() / q_per_scale());
-            } else {
-                ok = up(mtp ? st_.mtp_kc : ls.kc[j], f.k, split, k.k, rows, row_bytes(false)) &&
-                     up(mtp ? st_.mtp_vc : ls.vc[j], f.v, split, k.v, rows, row_bytes(false));
+            const bool quant = card.o.kv_quantized();
+            const bool k5 = card.o.kv_k8v5;
+            const size_t kv_row = (size_t) cg.n_kv * cg.head_dim;
+            const size_t qrow = quant ? (k5 ? kernels::kv8_key_bytes(kv_row) : kernels::kv_code_bytes(kv_row, card.o.kv_fp4))
+                                      : row_bytes(false);
+            const size_t vrow = quant ? (k5 ? kernels::kv8_value_bytes(kv_row) : qrow) : row_bytes(false);
+            const size_t per_scale = card.o.kv_fp4 ? 8 : 32;
+            for (size_t ai = 0; ai < card.attn_layers.size(); ++ai) {
+                if (card.attn_window[ai] > 0) continue;
+                const core::ConversationKv& k = kv[i++];
+                if (k.format != (quant ? (k5 ? 4 : card.o.kv_fp4 ? 3 : 2) : 1) || k.heads != cg.n_kv || k.head_dim != cg.head_dim)
+                    return fail(m_.o.arch + ": a parked conversation has other caches");
+                const size_t rows = (size_t) positions * qrow;
+                const size_t vrows = (size_t) positions * vrow;
+                const kernels::KvFar f = ls.far_kv[ai];
+                const size_t split = (size_t) std::min<int64_t>(f.at, positions) * qrow;
+                const size_t vsplit = (size_t) std::min<int64_t>(f.at, positions) * vrow;
+                bool ok;
+                if (quant) {
+                    const kernels::KvInt8& q = ls.kq[ai];
+                    ok = up(q.k, f.q8.k, split, k.k, rows, qrow) && up(q.v, f.q8.v, vsplit, k.v, vrows, vrow);
+                    if (ok && !k5)
+                        ok = up(q.ks, f.q8.ks, split / per_scale, k.k_scale, rows / per_scale, qrow / per_scale) &&
+                             up(q.vs, f.q8.vs, split / per_scale, k.v_scale, rows / per_scale, qrow / per_scale);
+                } else {
+                    ok = up(ls.kc[ai], f.k, split, k.k, rows, qrow) &&
+                         up(ls.vc[ai], f.v, split, k.v, vrows, vrow);
+                }
+                if (!ok) return fail(m_.o.arch + ": a parked conversation has other caches");
             }
-            if (!ok) return fail(m_.o.arch + ": a parked conversation has other caches");
+        }
+        if (drafter_) {
+            const core::ConversationKv& k = kv[i++];
+            const core::OnDevice on(st_.dev);
+            cs_now = st_.pooled.stride();
+            if (k.format != 1 || k.heads != g_.n_kv || k.head_dim != g_.head_dim)
+                return fail(m_.o.arch + ": a parked conversation has other caches");
+            const size_t rows = (size_t) positions * row_bytes(false);
+            if (!up(st_.mtp_kc, nullptr, 0, k.k, rows, row_bytes(false)) ||
+                !up(st_.mtp_vc, nullptr, 0, k.v, rows, row_bytes(false)))
+                return fail(m_.o.arch + ": a parked conversation has other caches");
         }
         pend_T_ = 0;
         return {};

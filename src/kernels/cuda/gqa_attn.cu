@@ -1865,6 +1865,7 @@ void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, co
         r.causal = g.causal ? 1 : 0;
         r.block = g.block && !g.causal ? 1 : 0;
         r.pos_dev = g.pos_dev;
+        r.tree_mask = g.tree_mask;
         // pos_dev: kernels derive the chunk base on-device from row 0's window start; the baked 0 is a placeholder.
         const int64_t lo = g.pos_dev ? 0 : std::max<int64_t>(g.min_pos, g.pos0 - g.window + 1);
         r.base = (int) (lo / CHUNK);

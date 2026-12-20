@@ -20,11 +20,13 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/elementwise.hpp"
 
+#include "basalt/log.hpp"
 #include <algorithm>
 #include <atomic>
 #include <initializer_list>
 #include <cstddef>
 #include <vector>
+#include <cstdlib>
 
 namespace basalt::dense {
 namespace {
@@ -53,6 +55,31 @@ kernels::RopeSpec layer_rope(const Model& m, const Layer& L, int il) {
     else if (il >= 0 && !m.g.layer_rope_rot.empty() && (size_t) il < m.g.layer_rope_rot.size())
         r.rot = m.g.layer_rope_rot[(size_t) il];
     return r;
+}
+
+struct AttentionWindow {
+    int window = 0;
+    int64_t cap = 0;
+};
+
+AttentionWindow attention_window(const Model& m, int il) {
+    AttentionWindow r;
+    r.window = layer_sliding_window(m.g, il);
+    if (r.window > 0) r.cap = layer_cache_cells(m.g, il, m.o.max_context);
+    return r;
+}
+
+int64_t window_scratch_cells(const Model& m, const AttentionWindow& w) {
+    return std::min<int64_t>(m.o.max_context, (int64_t) w.window + kernels::kGqaMaxWindow);
+}
+
+[[noreturn]] void reject_window(const char* message) {
+    basalt::log::error("basalt dense", "%s", message);
+    std::exit(1);
+}
+
+void check_window_cache(const AttentionWindow& w, const kernels::KvInt8& q8) {
+    if (w.window > 0 && q8.fp4) reject_window("sliding-window attention is not implemented for NVFP4 K/V");
 }
 // the scale the step after a prompt chunk product applies: an NVFP4 matrix's on MMQ (its product leaves it out), none after
 // F8 and NVFP4 planes (their products apply it)
@@ -289,11 +316,11 @@ void text_positions(std::vector<int32_t>& p3, int T, int64_t pos, int64_t delta)
 
 // the gated attention output's product: gate, ready and add into the residual rows (on the window gemm the attention
 // merge left the gated bf16 rows in m.ws.xq)
-void win_attn_out(Model& m, const Layer& L, int T, cudaStream_t s, bool k8v5 = false) {
+void win_attn_out(Model& m, const Layer& L, int T, cudaStream_t s, bool k8v5 = false, bool gated = true) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const void* yq;
-    if (on_wg(L.o.type) && !k8v5) {   // K8V5's merge cannot gate (the rows are rotated): the gate runs below
+    if (gated && on_wg(L.o.type) && !k8v5) {   // K8V5's merge cannot gate (the rows are rotated): the gate runs below
         yq = b.xq;
     } else {
         kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
@@ -346,20 +373,45 @@ void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int64
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
+    const AttentionWindow aw = attention_window(m, il);
+    check_window_cache(aw, q8);
     const kernels::RopeSpec rope = layer_rope(m, L, il);
     const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
     const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, T, g.eps, s);
     prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, T, s);
+    const kernels::KvFar prepare_far = aw.window > 0 ? kernels::KvFar{} : far_kv;
     kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
-                             pos, s, 256, true, 0, b.pos0, q8, far_kv);
+                             pos, s, 256, true, aw.cap, b.pos0, q8, prepare_far);
     // K8V5 stores V rotated: the merge cannot gate, so the output is rotated back here and the gate runs in the epilogue.
     // The MTP drafter's own cache is fp16 and takes no part in this.
     const bool k5 = q8.k8v5;
-    const bool gated = on_wg(L.o.type) && !k5;
-    kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, b.pos0, q8,
-                             gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask);
+    if (aw.window == 0) {
+        const bool gated = on_wg(L.o.type) && !k5;
+        kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, b.pos0, q8,
+                                 gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask);
+        if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
+        win_attn_out(m, L, T, s, k5);
+        return;
+    }
+
+    const bool gated = false;
+    kernels::GqaWindowSeg sg;
+    sg.k_cache = kc;
+    sg.v_cache = vc;
+    sg.pos0 = pos;
+    sg.T = T;
+    sg.hi = pos + T;
+    sg.window = aw.window;
+    sg.cap = aw.cap;
+    sg.block = false;
+    sg.q8 = q8;
+    sg.min_pos = 0;
+    sg.pos_dev = b.pos0;
+    sg.causal = true;
+    sg.tree_mask = tree_mask;
+    kernels::gqa_window_attn_segs(b.qo, g.n_head, g.n_kv, g.head_dim, &sg, 1, b.attn, window_scratch_cells(m, aw), b.ao, s, false);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
-    win_attn_out(m, L, T, s, k5);
+    win_attn_out(m, L, T, s, k5, gated);
 }
 
 void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStream_t s, const int32_t* tree_parent = nullptr) {
@@ -605,7 +657,10 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
     ChunkScratch& b = m.cs;
     const kernels::RopeSpec rope = layer_rope(m, L, il);
     const int H = g.n_embd, AQ = g.n_head * g.head_dim;
+    const AttentionWindow aw = attention_window(m, il);
     const bool f8 = all_f8({&L.q, &L.k, &L.v, &L.o}), nvfp4 = all_nvfp4({&L.q, &L.k, &L.v, &L.o});
+    if (aw.window > 0 && (f8 || nvfp4)) reject_window("sliding-window attention is not implemented for F8/NVFP4 outputs");
+    check_window_cache(aw, q8);
     if (f8 || nvfp4) {
         // the norm in the quantizer, the q, k and v products BF16 out (F8: one product), the gate's rows straight to E4M3 for
         // an F8 o, else to BF16 rows with each row's amax, read once by o's FP4 quantizer
@@ -663,8 +718,18 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
         gemm(m, L.k, b.k, T, s);
         if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
         gemm(m, L.v, b.v, T, s);
-        kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, L.k_norm, g.eps, rope, b.pos, T, 0, g.n_kv, nullptr, kc, vc, pos, s,
-                                 256, true, 0, nullptr, q8, far_kv);
+        if (aw.window == 0) {
+            kernels::attn_qk_prepare(nullptr, b.k, b.v, nullptr, L.k_norm, g.eps, rope, b.pos, T, 0, g.n_kv, nullptr, kc, vc, pos, s,
+                                     256, true, 0, nullptr, q8, far_kv);
+        } else {
+            const int tile = std::max(1, std::min(m.rows, kernels::kGqaMaxWindow));
+            for (int off = 0; off < T; off += tile) {
+                const int nt = std::min(tile, T - off);
+                const size_t kv0 = (size_t) off * g.n_kv * g.head_dim;
+                kernels::attn_qk_prepare(nullptr, b.k + kv0, b.v + kv0, nullptr, L.k_norm, g.eps, rope, b.pos + off * 3, nt, 0,
+                                         g.n_kv, nullptr, kc, vc, pos + off, s, 256, true, aw.cap, nullptr, q8, kernels::KvFar{});
+            }
+        }
         return;
     }
     chunk_act(m, b.xn, L.q.type, H, T, s);
@@ -673,10 +738,38 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
     gemm(m, L.k, b.k, T, s);
     if (L.v.type != L.k.type) chunk_act(m, b.xn, L.v.type, H, T, s);
     gemm(m, L.v, b.v, T, s);
-    kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
-                             pos, s, 256, true, 0, nullptr, q8, far_kv);
-    kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
-                             kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s));
+    if (aw.window == 0) {
+        kernels::attn_qk_prepare(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, T, g.n_head, g.n_kv, b.qo, kc, vc,
+                                 pos, s, 256, true, 0, nullptr, q8, far_kv);
+        kernels::gqa_prompt_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.ao, s, prompt_cells(m, q8, pos + T, s), b.attn_split,
+                                 kernels::gqa_prompt_split_floats(m.chunk, g.n_head, kAttnSplits), stage_far(m, far_kv, pos, T, s));
+    } else {
+        const int tile = std::max(1, std::min(m.rows, kernels::kGqaMaxWindow));
+        const int64_t scratch_cells = window_scratch_cells(m, aw);
+        for (int off = 0; off < T; off += tile) {
+            const int nt = std::min(tile, T - off);
+            const size_t q0 = (size_t) off * g.n_head * g.head_dim;
+            const size_t kv0 = (size_t) off * g.n_kv * g.head_dim;
+            kernels::attn_qk_prepare(b.qfull + (size_t) off * g.n_head * 2 * g.head_dim, b.k + kv0, b.v + kv0,
+                                     L.q_norm, L.k_norm, g.eps, rope, b.pos + off * 3, nt, g.n_head, g.n_kv, b.qo + q0,
+                                     kc, vc, pos + off, s, 256, true, aw.cap, nullptr, q8, kernels::KvFar{});
+            kernels::GqaWindowSeg sg;
+            sg.k_cache = kc;
+            sg.v_cache = vc;
+            sg.pos0 = pos + off;
+            sg.T = nt;
+            sg.hi = pos + off + nt;
+            sg.window = aw.window;
+            sg.cap = aw.cap;
+            sg.block = false;
+            sg.q8 = q8;
+            sg.min_pos = 0;
+            sg.pos_dev = nullptr;
+            sg.causal = true;
+            sg.tree_mask = nullptr;
+            kernels::gqa_window_attn_segs(b.qo + q0, g.n_head, g.n_kv, g.head_dim, &sg, 1, b.attn, scratch_cells, b.ao + q0, s, false);
+        }
+    }
     if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
     kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
     chunk_residual_post(m, L.o, b.ag, AQ, T, s, L.attn_post_norm, g.post_eps);
@@ -1026,30 +1119,72 @@ int batch_max_n_bucket(int max_n) {
     return 16;
 }
 
-void batch_attn(Model& m, const Layer& L, int ai, int rows, int total_tiles, int ntl, cudaStream_t s, int il = -1) {
+void batch_attn(Model& m, const Layer& L, int ai, int rows, int total_tiles, int ntl, cudaStream_t s, int il = -1,
+                const BatchSeg* segs = nullptr, int S = 0) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
+    const AttentionWindow aw = attention_window(m, il);
+    const bool mtp = ai < 0;
+    if (aw.window > 0 && (!segs || S < 1 || mtp)) reject_window("sliding-window batch attention requires segments");
+    if (aw.window > 0 && m.o.kv_fp4) reject_window("sliding-window attention is not implemented for NVFP4 K/V");
     const kernels::RopeSpec rope = layer_rope(m, L, il);
     const bool all_wg = on_wg(L.q.type) && L.k.type == L.q.type && L.v.type == L.q.type;
     const void* xq = wnorm(m, b.x, L.attn_norm, all_wg ? nullptr : b.xn, L.q.type, H, rows, g.eps, s);
     prod_group(m, all_wg ? nullptr : b.xn, xq, L.q.type, {{&L.q, b.qfull}, {&L.k, b.k}, {&L.v, b.v}}, rows, s);
-    // every segment's queries and cache cells in one launch, then every segment's attention in one launch
-    const kernels::AttnBatchMeta* meta = batch_ameta(m);
-    const bool mtp = ai < 0;
-    const kernels::AttnSegKv* kv = mtp ? b.attn_kv : (b.attn_kv + ai);
-    const int kv_stride = mtp ? 1 : m.n_attn;
-    kernels::attn_qk_prepare_segs_dev(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, rows, g.n_head, g.n_kv,
-                                      b.qo, meta, kv, kv_stride, s);
     const bool k5 = !mtp && m.o.kv_k8v5;   // the MTP drafter's own cache is fp16
-    const bool i8 = !mtp && m.o.kv_quantized();
-    const bool f4 = i8 && m.o.kv_fp4;
-    const bool gated = on_wg(L.o.type) && !k5;
-    kernels::gqa_decode_attn_segs_dev(b.qo, g.n_head, g.n_kv, rows, total_tiles, meta, kv, kv_stride, i8, f4, b.attn,
-                                      m.o.max_context, gated ? nullptr : b.ao, s, gated ? b.qfull : nullptr,
-                                      gated ? (uint16_t*) b.xq : nullptr, ntl);
-    if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) rows * g.n_head, s);
-    win_attn_out(m, L, rows, s, k5);
+    if (aw.window == 0) {
+        // Full layers keep the device-resident segment path, which can be captured for any session composition.
+        const kernels::AttnBatchMeta* meta = batch_ameta(m);
+        const kernels::AttnSegKv* kv = mtp ? b.attn_kv : (b.attn_kv + ai);
+        const int kv_stride = mtp ? 1 : m.n_attn;
+        kernels::attn_qk_prepare_segs_dev(b.qfull, b.k, b.v, L.q_norm, L.k_norm, g.eps, rope, b.pos, rows, g.n_head, g.n_kv,
+                                          b.qo, meta, kv, kv_stride, s);
+        const bool i8 = !mtp && m.o.kv_quantized();
+        const bool f4 = i8 && m.o.kv_fp4;
+        const bool gated = on_wg(L.o.type) && !k5;
+        kernels::gqa_decode_attn_segs_dev(b.qo, g.n_head, g.n_kv, rows, total_tiles, meta, kv, kv_stride, i8, f4, b.attn,
+                                          m.o.max_context, gated ? nullptr : b.ao, s, gated ? b.qfull : nullptr,
+                                          gated ? (uint16_t*) b.xq : nullptr, ntl);
+        if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) rows * g.n_head, s);
+        win_attn_out(m, L, rows, s, k5);
+        return;
+    }
+
+    // A sliding layer has a ring cache rather than a linear full cache.  Prepare and read each session's rows directly;
+    // Muse uses direct launches, so the host segment geometry is valid here.
+    const int64_t scratch_cells = window_scratch_cells(m, aw);
+    int row0 = 0;
+    for (int k = 0; k < S; ++k) {
+        SessionState& st = *segs[k].st;
+        const int T = segs[k].T;
+        const int64_t pos = segs[k].pos;
+        const size_t q0 = (size_t) row0 * g.n_head * g.head_dim;
+        const size_t kv0 = (size_t) row0 * g.n_kv * g.head_dim;
+        kernels::attn_qk_prepare(b.qfull + (size_t) row0 * g.n_head * 2 * g.head_dim, b.k + kv0, b.v + kv0,
+                                 L.q_norm, L.k_norm, g.eps, rope, b.pos + row0 * 3, T, g.n_head, g.n_kv,
+                                 b.qo + q0, st.kc[(size_t) ai], st.vc[(size_t) ai], pos, s, g.head_dim, true, aw.cap,
+                                 nullptr, st.kq[(size_t) ai], kernels::KvFar{});
+        kernels::GqaWindowSeg sg;
+        sg.k_cache = st.kc[(size_t) ai];
+        sg.v_cache = st.vc[(size_t) ai];
+        sg.pos0 = pos;
+        sg.T = T;
+        sg.hi = pos + T;
+        sg.window = aw.window;
+        sg.cap = aw.cap;
+        sg.block = false;
+        sg.q8 = st.kq[(size_t) ai];
+        sg.min_pos = 0;
+        sg.pos_dev = nullptr;
+        sg.causal = true;
+        sg.tree_mask = segs[k].tree ? segs[k].tree->mask : nullptr;
+        kernels::gqa_window_attn_segs(b.qo + q0, g.n_head, g.n_kv, g.head_dim, &sg, 1, b.attn, scratch_cells,
+                                      b.ao + q0, s, false);
+        if (k5) kernels::kv8_rotate_rows(b.ao + q0, (int64_t) T * g.n_head, s);
+        row0 += T;
+    }
+    win_attn_out(m, L, rows, s, k5, false);
 }
 
 void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int rows, int max_n, cudaStream_t s) {
@@ -1132,7 +1267,7 @@ void batch_body(Model& m, const BatchSeg* segs, int S) {
         window_layers(m, rows, b.dacc, [&](int il) {
             const Layer& L = w.layers[(size_t) il];
             if (L.kind == Mixer::Gdn) batch_gdn(m, L, m.gdn_index[(size_t) il], gdn_floats, S, rows, max_n, s);
-            else batch_attn(m, L, m.attn_index[(size_t) il], rows, total_tiles, ntl, s, il);
+            else batch_attn(m, L, m.attn_index[(size_t) il], rows, total_tiles, ntl, s, il, segs, S);
             win_ffn(m, L, rows, s);
         }, s);
         if (m.lb > 0) return;   // the second card of a split has no head
@@ -1266,11 +1401,11 @@ void chunk_layers(Model& m, SessionState& st, int T, int64_t pos, int l0, int l1
     // K/V streaming: the next attention layer that attends gets its earlier far cells staged meanwhile
     const auto prefetch_from = [&](int il0) {
         if (m.stage.at >= pos) return;
-        for (int j = il0; j < l1; ++j)
-            if (w.layers[(size_t) j].kind == Mixer::Attention) {
-                if (j < g.n_layers - 1 || last_read) stage_prefetch(m, st.far_kv[(size_t) m.attn_index[(size_t) j]], pos, s);
-                return;
-            }
+        for (int j = il0; j < l1; ++j) {
+            if (w.layers[(size_t) j].kind != Mixer::Attention || layer_sliding_window(g, j) > 0) continue;
+            if (j < g.n_layers - 1 || last_read) stage_prefetch(m, st.far_kv[(size_t) m.attn_index[(size_t) j]], pos, s);
+            return;
+        }
     };
     prefetch_from(l0);
     size_t next_target = 0;

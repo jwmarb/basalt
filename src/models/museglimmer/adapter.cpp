@@ -53,7 +53,8 @@ bool valid_kv(const std::string& kv) {
 
 dense::Options run_options(const GgufFile& gg, const model::LoadRequest& req) {
     dense::Options o;
-    o.max_context = std::min(req.max_context > 0 ? req.max_context : kContextLength, kContextLength);
+    const int64_t pack_ctx = pack_context(gg);
+    o.max_context = std::min<int64_t>(req.max_context > 0 ? req.max_context : pack_ctx, pack_ctx);
     o.sessions = std::max(req.sessions, 1);
     o.spec = req.spec;
     o.draft = req.draft;
@@ -65,7 +66,7 @@ dense::Options run_options(const GgufFile& gg, const model::LoadRequest& req) {
     o.kv_fp4 = req.kv == "nvfp4";
     o.kv_k8v5 = req.kv == "k8v5";
     o.kv_resident = req.kv_resident;
-    o.kv_pool = req.kv_pool && req.gpus.mode != program::GpuMode::Split && req.kv_resident == 0;
+    o.kv_pool = false;  // sliding-window layers keep their own ring caches
     o.prompt_chunk = req.gpus.mode == program::GpuMode::Peer ? 512
                        : req.gpus.mode == program::GpuMode::Split ? dense::kChunk : 0;
     o.arch = kArch;
@@ -234,6 +235,10 @@ private:
         dense::Geometry g = geometry(*gg, err);
         if (!err.empty()) return false;
         dense::Options o = run_options(*gg, req);
+        if (std::any_of(g.layer_window.begin(), g.layer_window.end(), [](int w) { return w > 0; }) && (o.kv_fp4 || o.kv_k8v5)) {
+            err = "museglimmer: sliding-window attention supports fp16 or int8 KV; use --kv int8";
+            return false;
+        }
         const bool want_block = o.drafter == dense::Drafter::Block;
         const int H = g.n_embd;
 
@@ -445,6 +450,15 @@ private:
                     err = "gpu-mode peer: Muse Glimmer 1.5 needs distinct CUDA devices";
                     return false;
                 }
+        for (int il = 0; il < g.n_layers; ++il) {
+            const int w = dense::layer_sliding_window(g, il);
+            if (w > 0 && dense::layer_cache_cells(g, il, o.max_context) < o.max_context) {
+                err = "gpu-mode peer: sliding-window attention needs --max-context at most " +
+                      std::to_string((long long) w + kernels::kGqaMaxWindow) +
+                      " (the sliding window plus one attention tile); use gpu-mode split for longer contexts";
+                return false;
+            }
+        }
         const model::SplitSpec s = split_spec(req.gpus);
         uint64_t all = s.fixed[0];
         for (uint64_t b : s.layer) all += b;
@@ -844,9 +858,8 @@ public:
 
     int max_slots() const override { return 64; }
     bool pooled_slots(const program::CommonOptions& o) const override {
-        const size_t b = o.gpu_mode.find_first_not_of(" \t"), e = o.gpu_mode.find_last_not_of(" \t");
-        const bool split = b != std::string::npos && o.gpu_mode.compare(b, e - b + 1, "split") == 0;   // (--gpu-mode, as given)
-        return o.kv_pool && o.kv_resident == 0 && !split;
+        (void) o;
+        return false;   // sliding-window layers keep their own ring caches, not a shared KV pool
     }
 
     // with a second card (a peer's prompt split or a layer split) a prompt reads alone

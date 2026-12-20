@@ -192,8 +192,9 @@ Model-specific peer behaviour worth knowing when extending:
   (`--kv-resident`, no prompt long enough at the context, no room for its layers) is refused. Split keeps each layer's cells and
   state on its card.
 - **Muse Glimmer 1.5** peer: two cards use 512-token prompt chunks; peer mode requires `--max-context`
-  greater than 1,024 tokens, and shorter reads stay on the main card. Split divides up to eight cards,
-  keeps output and drafter on main, and moves fp16/int8 KV only.
+  greater than 1,024 tokens and at most 2,176 tokens (the sliding window plus one attention tile); shorter
+  reads stay on the main card. Split divides up to eight cards,
+  keeps output and drafter on main, and moves fp16/int8 KV only. Its 39 sliding-window layers keep per-layer ring caches; the 13 global layers keep full-context cache, so splitting is what makes the 1M context fit.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.

@@ -18,7 +18,7 @@ inline constexpr int kHeads = 32;
 inline constexpr int kKvHeads = 2;
 inline constexpr int kHeadDim = 256;       // the converter pads the release's 128-wide heads for the dense stack
 inline constexpr int kRopeDim = 128;
-inline constexpr int64_t kContextLength = 2048;  // MVP cap: the pack's sliding window is also capped to this
+inline constexpr int64_t kFallbackContext = 2048;
 inline constexpr int kTypeF32 = 0, kTypeQ8_0 = 8, kTypeBf16 = 30, kTypeFracq4 = 47;
 
 inline const MetaValue* key(const GgufFile& g, const char* suffix) {
@@ -32,6 +32,10 @@ inline double key_f(const GgufFile& g, const char* suffix) {
     const MetaValue* v = key(g, suffix);
     return v ? v->num() : 0.0;
 }
+inline int64_t pack_context(const GgufFile& g) {
+    const uint64_t n = key_u(g, "context_length");
+    return n > 0 ? (int64_t) n : kFallbackContext;
+}
 
 /// The release's required metadata.  The two per-layer arrays are checked in full, not just their sampled items.
 inline std::string validate_meta(const GgufFile& g) {
@@ -40,8 +44,8 @@ inline std::string validate_meta(const GgufFile& g) {
     if (arch->s != kArch) return "architecture is '" + arch->s + "', this adapter requires 'museglimmer'";
 
     static constexpr const char* kRequired[] = {
-        "block_count", "embedding_length", "feed_forward_length", "attention.head_count", "attention.head_count_kv",
-        "attention.key_length", "attention.sliding_window", "attention.layer_norm_rms_epsilon",
+        "block_count", "embedding_length", "feed_forward_length", "context_length", "attention.head_count",
+        "attention.head_count_kv", "attention.key_length", "attention.sliding_window", "attention.layer_norm_rms_epsilon",
         "attention.post_norm_epsilon", "rope.freq_base", "rope.dimension_count", "output_multiplier",
         "final_logit_softcapping",
     };
@@ -50,8 +54,8 @@ inline std::string validate_meta(const GgufFile& g) {
         if (!v || !v->is_num()) return std::string("missing or invalid museglimmer.") + k;
     }
     static constexpr const char* kPositive[] = {
-        "block_count", "embedding_length", "feed_forward_length", "attention.head_count", "attention.head_count_kv",
-        "attention.key_length", "attention.sliding_window", "attention.layer_norm_rms_epsilon",
+        "block_count", "embedding_length", "feed_forward_length", "context_length", "attention.head_count",
+        "attention.head_count_kv", "attention.key_length", "attention.sliding_window", "attention.layer_norm_rms_epsilon",
         "attention.post_norm_epsilon", "rope.freq_base", "rope.dimension_count", "output_multiplier",
     };
     for (const char* k : kPositive)
@@ -74,9 +78,7 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     d.n_layers = (int64_t) key_u(g, "block_count");
     d.n_embd = (int64_t) key_u(g, "embedding_length");
     if (const MetaValue* t = g.get("tokenizer.ggml.tokens")) d.n_vocab = (int64_t) t->count;
-    // The release declares a much longer context.  This MVP runs at most its 2048-token sliding window; within that
-    // cap full attention and the sliding-window layers have the same visible history.
-    d.context_length = kContextLength;
+    d.context_length = pack_context(g);
     return d;
 }
 
@@ -99,7 +101,7 @@ inline dense::Geometry geometry(const GgufFile& g, std::string& err) {
         return o;
     }
 
-    o.context_length = kContextLength;
+    o.context_length = pack_context(g);
     o.eps = (float) key_f(g, "attention.layer_norm_rms_epsilon");
     o.post_eps = (float) key_f(g, "attention.post_norm_epsilon");
     o.rope.rot = (int) key_u(g, "rope.dimension_count");
@@ -107,12 +109,16 @@ inline dense::Geometry geometry(const GgufFile& g, std::string& err) {
     o.rope.scaling.freq_base = o.rope.theta;
     o.kinds.assign((size_t) o.n_layers, dense::Mixer::Attention);
 
-    // A full-attention layer has no rotary positions in this release.  The sliding-window pattern itself needs no
-    // per-layer cache policy while the context is capped at the pack's 2048-token window.
+    // Sliding-window layers rotate at the base theta; the global full-attention layers have no rotary positions.
     const MetaValue* rope_layers = key(g, "rope_layers");
     o.layer_rope_rot.reserve((size_t) o.n_layers);
     for (int il = 0; il < o.n_layers; ++il)
         o.layer_rope_rot.push_back(rope_layers->items[(size_t) il].num() != 0 ? o.rope.rot : 0);
+    const int window = (int) key_u(g, "attention.sliding_window");
+    const MetaValue* swa = key(g, "attention.sliding_window_pattern");
+    o.layer_window.reserve((size_t) o.n_layers);
+    for (int il = 0; il < o.n_layers; ++il)
+        o.layer_window.push_back(swa->items[(size_t) il].num() != 0 ? window : 0);
     err = o.check();
     return o;
 }

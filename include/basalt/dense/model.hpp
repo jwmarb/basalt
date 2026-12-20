@@ -109,6 +109,7 @@ struct Geometry {
     int n_head = 0, n_kv = 0, head_dim = 0;
     kernels::RopeSpec rope;
     std::vector<int> layer_rope_rot;   ///< optional per-layer rotary widths; empty uses Geometry::rope.rot
+    std::vector<int> layer_window;     ///< optional per-layer sliding window in tokens; empty or 0: full attention
     int gdn_state = 0, gdn_k_heads = 0, gdn_v_heads = 0, gdn_conv = 0;
     kernels::GdnGate gdn_gate = kernels::GdnGate::Silu;
     float eps = 1e-6f;
@@ -122,6 +123,10 @@ struct Geometry {
     /// Empty when the shared kernels take this geometry, else why not.
     std::string check() const;
 };
+
+int layer_sliding_window(const Geometry& g, int il);
+int64_t layer_cache_cells(const Geometry& g, int il, int64_t max_context);
+uint64_t kv_cell_bytes(const Geometry& g, int kv_format);
 
 struct Weights {
     std::vector<Layer> layers;
