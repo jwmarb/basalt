@@ -386,10 +386,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // The launch margin stays outside the buffers. Keep displaced copies there too,
         // subject to the untouched range after the actual allocations.
         const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, savings() + kMargin, staged_layers);
-        if (tier->tier_failed()) {
-            err = "could not move the expert copies for the prompt";
-            return false;
-        }
+        if (tier->tier_failed())
+        if (tier->tier_failed())
+            return fail_read("could not move the expert copies for the prompt");
         if (!lent && tail_rows > 0) {   // the riding piece's stream goes first, and the chunks' streams are asked for as a read without
             tail_rows = 0;              // a rider asks: its first pass is the first of the passes the chunks spread over evenly
             const int total = (rows + rows_ - 1) / rows_, passes = (total + pass_limit() - 1) / pass_limit();

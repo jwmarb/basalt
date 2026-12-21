@@ -116,6 +116,13 @@ int lower_ladder(int br) {
     return 0;
 }
 
+// The smallest block-ladder rung a chunk of `chunk_rows` rows needs: the rung is the block loop's step, so a chunk
+// wider than the largest rung keeps that rung and a narrow chunk never opens a block it cannot fill once.
+int chunk_rung(int chunk_rows) {
+    for (int i = kLadderN - 1; i >= 0; --i)
+        if (kLadder[i] >= chunk_rows) return kLadder[i];
+    return kLadder[0];
+}
 }  // namespace
 
 struct PromptPeer::Card {
@@ -125,6 +132,7 @@ struct PromptPeer::Card {
     cudaEvent_t in_ev = nullptr, out_ev = nullptr, out_read_ev = nullptr;
     uint8_t* pin = nullptr;
     size_t pin_bytes = 0;
+    int pin_rows = 0;
     float *pin_lat = nullptr, *pin_rw = nullptr, *pin_norm = nullptr, *pin_comb = nullptr;
     int32_t* pin_ids = nullptr;
     PeerScratch scratch;
@@ -228,31 +236,6 @@ bool PromptPeer::init(const Geometry& g, int main_device, const std::vector<int>
             shutdown();
             return false;
         }
-    }
-    const uint64_t lat_b = align16((uint64_t) max_chunk_rows * (uint64_t) lt_ * 4);
-    const uint64_t ids_b = align16((uint64_t) max_chunk_rows * (uint64_t) k_ * 4);
-    const uint64_t rw_b = align16((uint64_t) max_chunk_rows * (uint64_t) k_ * 4);
-    const uint64_t norm_b = align16((uint64_t) lt_ * 4);
-    const uint64_t comb_b = align16((uint64_t) max_chunk_rows * (uint64_t) lt_ * 4);
-    const size_t total = (size_t) (lat_b + ids_b + rw_b + norm_b + comb_b);
-    for (auto& up : cards_) {
-        Card& c = *up;
-        const core::OnDevice od(main_dev_);
-        uint8_t* p = nullptr;
-        if (cudaHostAlloc((void**) &p, total, cudaHostAllocPortable) != cudaSuccess) {
-            (void) cudaGetLastError();
-            err = "mistral5 prompt peer: cannot pin the card's bounce (" + std::to_string(total >> 20) + " MiB)";
-            shutdown();
-            return false;
-        }
-        c.pin = p;
-        c.pin_bytes = total;
-        uint64_t off = 0;
-        c.pin_lat = reinterpret_cast<float*>(p + off), off += lat_b;
-        c.pin_ids = reinterpret_cast<int32_t*>(p + off), off += ids_b;
-        c.pin_rw = reinterpret_cast<float*>(p + off), off += rw_b;
-        c.pin_norm = reinterpret_cast<float*>(p + off), off += norm_b;
-        c.pin_comb = reinterpret_cast<float*>(p + off), off += comb_b;
     }
     return true;
 }
@@ -373,10 +356,10 @@ bool PromptPeer::open(int chunk_rows, std::string& err) {
         const cudaError_t e = cudaMemGetInfo(&free_b, &total_b);
         if (e != cudaSuccess) {
             (void) cudaGetLastError();
-            const std::string why = "cannot query the card's free memory: " + std::string(cudaGetErrorString(e));
-            fail(why);
-            err = "mistral5 prompt peer: " + why;
-            return false;
+            basalt::log::warn("basalt mistral5",
+                              "prompt peer: card %zu (device %d) disabled: cannot query free memory: %s", c,
+                              cards_[c]->device, cudaGetErrorString(e));
+            continue;   // a zero budget below disables the card; its layers stage
         }
         const uint64_t reserve = tier_ ? tier_->peer_reserve_bytes(c) : 0;
         const uint64_t need = reserve + kModuleMargin;
@@ -393,13 +376,15 @@ bool PromptPeer::open_with_budget(const std::vector<uint64_t>& budgets, int chun
     }
     free_all();
     if (failed(err)) return false;
-    std::string hard_err;
-    for (size_t c = 0; c < cards_.size() && hard_err.empty(); ++c) {
+    const int rung_cap = chunk_rung(chunk_rows);
+    for (size_t c = 0; c < cards_.size(); ++c) {
         Card& cd = *cards_[c];
         cd.block_rows = 0;
         if (card_layer_count_[c] <= 0) continue;
         const uint64_t budget = c < budgets.size() ? budgets[c] : 0;
         int br = peer_block_rows(budget, g_);
+        if (br > rung_cap) br = rung_cap;
+        std::string card_err;
         while (br > 0) {
             const core::OnDevice od(cd.device);
             PeerScratch sc;
@@ -410,8 +395,8 @@ bool PromptPeer::open_with_budget(const std::vector<uint64_t>& budgets, int chun
                 continue;
             }
             if (ce != cudaSuccess) {
+                card_err = "scratch: " + std::string(cudaGetErrorString(ce));
                 (void) cudaGetLastError();
-                hard_err = "card " + std::to_string(cd.device) + " scratch: " + cudaGetErrorString(ce);
                 break;
             }
             cudaError_t ue = cudaSuccess;
@@ -424,27 +409,58 @@ bool PromptPeer::open_with_budget(const std::vector<uint64_t>& budgets, int chun
                 if (ue == cudaSuccess) ue = cudaStreamSynchronize(cd.stream);
             }
             if (ue != cudaSuccess) {
+                card_err = "cannot upload the layer tables: " + std::string(cudaGetErrorString(ue));
                 (void) cudaGetLastError();
                 peer_scratch_free(sc);
-                hard_err = "cannot upload the layer tables: " + std::string(cudaGetErrorString(ue));
                 break;
+            }
+            // The bounce is pinned here, for the chunk this open serves and only on a card that will run one: a card
+            // with no all-peer layers (or no room for its scratch) costs the read no host memory at all.
+            const uint64_t lat_b = align16((uint64_t) chunk_rows * (uint64_t) lt_ * 4);
+            const uint64_t ids_b = align16((uint64_t) chunk_rows * (uint64_t) k_ * 4);
+            const uint64_t rw_b = align16((uint64_t) chunk_rows * (uint64_t) k_ * 4);
+            const uint64_t norm_b = align16((uint64_t) lt_ * 4);
+            const uint64_t comb_b = align16((uint64_t) chunk_rows * (uint64_t) lt_ * 4);
+            const size_t total = (size_t) (lat_b + ids_b + rw_b + norm_b + comb_b);
+            if (!cd.pin || cd.pin_bytes < total) {
+                const core::OnDevice odm(main_dev_);
+                if (cd.pin) cudaFreeHost(cd.pin);
+                cd.pin = nullptr;
+                cd.pin_bytes = 0;
+                cd.pin_rows = 0;
+                cd.pin_lat = cd.pin_rw = cd.pin_norm = cd.pin_comb = nullptr;
+                cd.pin_ids = nullptr;
+                uint8_t* p = nullptr;
+                if (cudaHostAlloc((void**) &p, total, cudaHostAllocPortable) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    card_err = "cannot pin the chunk bounce (" + std::to_string(total >> 20) + " MiB)";
+                    peer_scratch_free(sc);
+                    break;
+                }
+                cd.pin = p;
+                cd.pin_bytes = total;
+                cd.pin_rows = chunk_rows;
+                uint64_t off = 0;
+                cd.pin_lat = reinterpret_cast<float*>(p + off), off += lat_b;
+                cd.pin_ids = reinterpret_cast<int32_t*>(p + off), off += ids_b;
+                cd.pin_rw = reinterpret_cast<float*>(p + off), off += rw_b;
+                cd.pin_norm = reinterpret_cast<float*>(p + off), off += norm_b;
+                cd.pin_comb = reinterpret_cast<float*>(p + off);
             }
             cd.scratch = sc;
             cd.block_rows = br;
             cd.out_read_recorded = false;
             break;
         }
-        if (br == 0 && hard_err.empty()) {
+        if (!card_err.empty()) {
+            disable_card(c, card_err);
+            continue;
+        }
+        if (br == 0) {
             basalt::log::warn("basalt mistral5",
                               "prompt peer: card %zu (device %d) disabled: no room for a 64-row block (%d layers staged)",
                               c, cd.device, card_layer_count_[c]);
         }
-    }
-    if (!hard_err.empty()) {
-        free_all();
-        fail(hard_err);
-        err = "mistral5 prompt peer: " + hard_err;
-        return false;
     }
     if (!cards_.empty()) {
         int all_peer = 0;
@@ -473,6 +489,19 @@ void PromptPeer::free_scratch(Card& c) {
     }
     c.block_rows = 0;
     c.out_read_recorded = false;
+}
+
+// Recoverable open failures fall back to staging instead of failing every later read: the card's layers classify as
+// unowned (layer_card checks block_rows) and the next read may try again.
+void PromptPeer::disable_card(size_t card, const std::string& why) {
+    if (card >= cards_.size()) return;
+    Card& cd = *cards_[card];
+    {
+        const core::OnDevice od(cd.device);
+        free_scratch(cd);
+    }
+    basalt::log::warn("basalt mistral5", "prompt peer: card %zu (device %d) disabled: %s (%d layers staged)", card,
+                      cd.device, why.c_str(), card_layer_count_[card]);
 }
 
 void PromptPeer::free_all() {
@@ -564,6 +593,7 @@ void PromptPeer::launch(int layer, const float* lat, const int32_t* ids, const f
     Card& cd = *cards_[(size_t) c];
     if (rows < 1 || rows > max_chunk_rows_) throw_error("rows out of range");
     if (!cd.scratch.block || cd.block_rows <= 0) throw_error("the card is not open");
+    if (!cd.pin || rows > cd.pin_rows) throw_error("the card's bounce does not hold the launch's rows");
     const size_t lat_bytes = (size_t) rows * (size_t) lt_ * 4;
     const size_t pair_bytes = (size_t) rows * (size_t) k_ * 4;
     const size_t norm_bytes = (size_t) lt_ * 4;

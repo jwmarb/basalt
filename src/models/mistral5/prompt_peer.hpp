@@ -65,13 +65,15 @@ public:
     PromptPeer(const PromptPeer&) = delete;
     PromptPeer& operator=(const PromptPeer&) = delete;
 
-    /// Sets up the cards' streams, events and page-locked bounce (no VRAM). An empty device list leaves the proxy idle.
+    /// Sets up the cards' streams and events (no VRAM; an empty device list leaves the proxy idle). The page-locked
+    /// bounce a card crosses through is pinned in `open`, only for the cards that run a chunk.
     bool init(const Geometry& g, int main_device, const std::vector<int>& devices, int max_chunk_rows, std::string& err);
     /// Classifies every MoE layer from the tier's placement: all-peer layers go to their card, the rest fall back to the
     /// main card's staging. Nothing when the tier has fewer than two peers.
     void classify(core::ExpertTier& tier);
-    /// Opens each used card's scratch for a chunk of `chunk_rows` rows, its budget from the card's free memory less the
-    /// tier reserve and a 64 MiB module margin.
+    /// Opens each used card's scratch and bounce for a chunk of `chunk_rows` rows, its budget from the card's free
+    /// memory less the tier reserve and a 64 MiB module margin. A card whose query, scratch or pin fails is disabled
+    /// (its layers stage) rather than failing the read.
     bool open(int chunk_rows, std::string& err);
     /// `open` with explicit per-card available budgets (a parity test drives this); OOM halves down the ladder and a card
     /// with no room for 64 rows is disabled.
@@ -106,6 +108,7 @@ private:
     struct Card;
     void shutdown();
     void free_scratch(Card& c);
+    void disable_card(size_t card, const std::string& why);
     void fail(const std::string& why);
     [[noreturn]] void throw_error(const std::string& why);
 
