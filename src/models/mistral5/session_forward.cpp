@@ -45,6 +45,7 @@ bool Session::check(std::string& err) {
         err = std::string("CUDA: ") + cudaGetErrorString(e);
         return false;
     }
+    if (m_.prompt().failed(err)) return false;
     return true;
 }
 
@@ -436,9 +437,14 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
-    if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
+    if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores — on an all-peer layer's peer card, else on the card or staged
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
-        prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+        if (prompt_->peer_card(mw.layer) >= 0) {
+            // peer dispatch is joined by cross-device events in moe_finish (peer_join)
+            prompt_->experts_peer(mw.layer, w.lat, w.ids, w.rw, rows, stream_);
+        } else {
+            prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
+        }
     } else {
         const int32_t* ids = moe_route(w, mw, x, rows, ring, card);
         decode_own(w, mw, rows, card, ids);
@@ -454,7 +460,10 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
                   warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
     else if (!w.prompt_rows(rows) && ex && ex->off_card() && ex->peer())
         ex->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
-    latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
+    if (w.prompt_rows(rows) && prompt_->peer_card(mw.layer) >= 0)
+        prompt_->peer_join(mw.layer, rows, w.latn, stream_);
+    else
+        latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
 

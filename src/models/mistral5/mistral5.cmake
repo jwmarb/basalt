@@ -10,9 +10,10 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
   src/models/mistral5/model_tier.cpp
   src/models/mistral5/dflash2_load.cpp
   src/models/mistral5/session_dflash2_taps.cpp src/models/mistral5/session_dflash2.cpp
-  src/models/mistral5/prompt.cpp src/models/mistral5/experts.cpp src/models/mistral5/peer_direct.cpp src/models/mistral5/session.cpp src/models/mistral5/session_decode.cpp
-  src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
-  src/models/mistral5/session_prompt.cpp src/models/mistral5/memory_plan.cpp
+  src/models/mistral5/prompt.cpp src/models/mistral5/prompt_peer.cpp src/models/mistral5/experts.cpp src/models/mistral5/peer_direct.cpp
+  src/models/mistral5/session.cpp src/models/mistral5/session_decode.cpp
+  src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp
+  src/models/mistral5/session_state.cpp src/models/mistral5/session_prompt.cpp src/models/mistral5/memory_plan.cpp
   src/models/mistral5/split_plan.cpp src/models/mistral5/split_run.cpp src/models/mistral5/vision.cpp)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
@@ -30,6 +31,11 @@ if(BUILD_TESTING)
   target_include_directories(mistral5_sdsa_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_sdsa_parity PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_sdsa_parity COMMAND mistral5_sdsa_parity)
+  add_executable(mistral5_prompt_peer_parity src/models/mistral5/kernels/prompt_peer_parity.cpp)
+  target_include_directories(mistral5_prompt_peer_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mistral5_prompt_peer_parity PRIVATE model_mistral5 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_prompt_peer_parity COMMAND mistral5_prompt_peer_parity)
+  set_tests_properties(mistral5_prompt_peer_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   add_executable(mistral5_peer_exchange_parity src/models/mistral5/kernels/peer_exchange_parity.cpp)
   target_include_directories(mistral5_peer_exchange_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_peer_exchange_parity PRIVATE mistral5_kernels ${_gpu_runtime_target})

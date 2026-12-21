@@ -3,10 +3,12 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied from the RAM tier into two alternating staging buffers. The squared ReLU of the MLPs
-// and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
-// buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
-// when the conversation decodes again (end).
+// card's from the tier, the others copied from the RAM tier (or a second card's homes, through pinned bounce memory or
+// card to card) into two alternating staging buffers. A MoE layer whose every expert has a home on one peer card runs its
+// prompt expert products and latent combine on that peer card (PromptPeer); the layers that are not all-peer keep the
+// staging path. The squared ReLU of the MLPs and the routed experts runs in the up product's epilogue, which writes the
+// down product's MXFP8 rows. The path's buffers and the staging are borrowed from the tier's copies while prompts are
+// read (ExpertTier::lend) and given back when the conversation decodes again (end).
 #pragma once
 
 #include "models/mistral5/model.hpp"
@@ -27,6 +29,12 @@ struct RouterArgs;
 
 namespace basalt::models::mistral5 {
 
+/// The layer whose staging copy follows layer `l` in the pipeline (`l + 1`), or -1 past the last MoE layer or while a
+/// pass holds the staging. A layer computed on a peer card advances the pipeline exactly as a staged one does: the
+/// slot parity follows the layer index, so a skipped advance leaves a staged layer behind it uncopied.
+inline int staging_next_layer(int l, int n_moe, bool hold) { return !hold && l + 1 < n_moe ? l + 1 : -1; }
+
+class PromptPeer;
 class Session;
 struct Work;
 
@@ -129,8 +137,15 @@ public:
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
-    /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
+    /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer after it.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    /// The active peer card of MoE layer `l`'s prompt experts, or -1 (main card's staging).
+    int peer_card(int l) const;
+    /// A peer layer's chunk: its latent rows, choices and weights to its card, which computes the products and their
+    /// latent combine; peer_join brings the combined rows into the session's latn.
+    void experts_peer(int l, const float* lat, const int32_t* ids, const float* rw, int rows, cudaStream_t st);
+    void peer_join(int l, int rows, float* latn, cudaStream_t st);
+    bool failed(std::string& err) const;
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
                             uint32_t*& k_panels, float*& q_panels, cudaStream_t st);
@@ -142,12 +157,15 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l, int rows);
+    void advance_staging(int l, int rows, cudaStream_t st);
     size_t staging_bytes() const { return 2 * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     int n_layers() const;
     int pack_layer(int l) const;
     cudaError_t alloc_all();
-    void free_all();
+    void free_all(bool peer = true);
     uint64_t work_bytes(int R) const;
+    std::unique_ptr<PromptPeer> peer_;
+    std::vector<const float*> lat_norm_;   // [moe layer] the latent norm on the main card
 
     Mistral5Model& m_;
     int card_ = 0;
