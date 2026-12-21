@@ -62,7 +62,7 @@ public:
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
 
-    explicit PromptPath(Mistral5Model& m);
+    explicit PromptPath(Mistral5Model& m, int card = 0);
     ~PromptPath();
     bool init(std::string& err);
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
@@ -83,12 +83,13 @@ public:
     /// pass rather than once a chunk. 1 when no expert is off the card or there is no room beside the buffers.
     int pass_cap() const { return (int) pass_streams_.size(); }
     /// The most chunks of a read handed to the path at once, so at most that many rows (times kMaxChunk) to begin().
+    /// A gpu-mode split reads one chunk a pass, since its card hand-off carries one chunk's streams.
     int pass_limit() const;
     /// A short last piece of a read, of at most kTailRides rows, rides in the read's last pass as one more chunk with a stream
     /// of its own, sized to it (a chunk of the pass limit would be a whole sweep of the staging for a few rows). `rows` is that
     /// piece (0: none); set before begin() so that it lends the room, and before the read's passes are planned.
     static constexpr int kTailRides = 4096;
-    void ride(int rows) { ride_ = std::min(rows, kTailRides); }
+    void ride(int rows) { ride_ = m_.split() ? 0 : std::min(rows, kTailRides); }
     int tail_ride() const { return ride_; }
     /// The chunks a pass takes: pass_cap() of the full width and, when begin() had room for it, the short one.
     int pass_slots() const { return pass_cap() + (tail_streams_ ? 1 : 0); }
@@ -142,11 +143,14 @@ private:
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l, int rows);
     size_t staging_bytes() const { return 2 * (size_t) stage_n_ * m_.stage_slot() + 4096; }
+    int n_layers() const;
+    int pack_layer(int l) const;
     cudaError_t alloc_all();
     void free_all();
     uint64_t work_bytes(int R) const;
 
     Mistral5Model& m_;
+    int card_ = 0;
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
