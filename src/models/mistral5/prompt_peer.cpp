@@ -415,7 +415,8 @@ bool PromptPeer::open_with_budget(const std::vector<uint64_t>& budgets, int chun
                 break;
             }
             // The bounce is pinned here, for the chunk this open serves and only on a card that will run one: a card
-            // with no all-peer layers (or no room for its scratch) costs the read no host memory at all.
+            // with no all-peer layers (or no room for its scratch) pins nothing at all; a card that opened an earlier
+            // read keeps its pin for the reads to come, until a wider chunk needs a bigger one.
             const uint64_t lat_b = align16((uint64_t) chunk_rows * (uint64_t) lt_ * 4);
             const uint64_t ids_b = align16((uint64_t) chunk_rows * (uint64_t) k_ * 4);
             const uint64_t rw_b = align16((uint64_t) chunk_rows * (uint64_t) k_ * 4);

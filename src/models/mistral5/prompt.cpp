@@ -387,7 +387,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // subject to the untouched range after the actual allocations.
         const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, savings() + kMargin, staged_layers);
         if (tier->tier_failed())
-        if (tier->tier_failed())
             return fail_read("could not move the expert copies for the prompt");
         if (!lent && tail_rows > 0) {   // the riding piece's stream goes first, and the chunks' streams are asked for as a read without
             tail_rows = 0;              // a rider asks: its first pass is the first of the passes the chunks spread over evenly
@@ -520,9 +519,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 dev = to;
                 if (save) {
                     if (cudaMemcpyAsync(to, save, x.bytes, cudaMemcpyDeviceToDevice, copy_) != cudaSuccess) {
-                        free_all();
-                        err = "cannot stage a displaced expert";
-                        return false;
+                        return fail_read("cannot stage a displaced expert");
                     }
                     x.ready = true;
                     ++ready;
@@ -536,9 +533,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (ready) {
         basalt::log::info("basalt mistral5", "prompt path: %d first-pass experts staged on the card", ready);
         if (cudaStreamSynchronize(copy_) != cudaSuccess) {
-            free_all();
-            err = "cannot finish staging displaced experts";
-            return false;
+            return fail_read("cannot finish staging displaced experts");
         }
     }
     if (reused)

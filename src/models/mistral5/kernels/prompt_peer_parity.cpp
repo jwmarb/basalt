@@ -5,6 +5,8 @@
 #include "basalt/core/cuda_cc.hpp"
 #include "prompt_peer_fixtures.hpp"
 
+#include <stdexcept>
+
 namespace {
 
 void run_main_sequence(const Geometry& g, const PeerScratch& sc, const DeviceBufs& d, int layer, int rows, cudaStream_t st) {
@@ -610,6 +612,7 @@ void test_mixed_layout_staging(cudaStream_t main_st) {
     // Layers 0, 3 and 5 are all-peer; 1, 2 and 4 stay staged on the main card.
     for (int l : {0, 3, 5}) expect(pp.set_layer(l, 0, d1.up[(size_t) l], d1.dn[(size_t) l], err), "mixed: set peer layer");
     expect(pp.open_with_budget({peer_scratch_bytes(g, 3072)}, rows, err), "mixed: open");
+    expect(pp.block_rows(0) == 64, "mixed: a 37-row chunk caps the rung at 64");
     expect(pp.layer_card(0) == 0 && pp.layer_card(1) == -1 && pp.layer_card(2) == -1 && pp.layer_card(3) == 0 &&
                pp.layer_card(4) == -1 && pp.layer_card(5) == 0,
            "mixed: layer layout");
@@ -684,6 +687,24 @@ void test_mixed_layout_staging(cudaStream_t main_st) {
     cudaFreeHost(got);
     pp.end(nullptr);
     expect(!pp.failed(ferr), "mixed: clean end");
+
+    // A launch wider than the bounce open() pinned is refused before it touches the pin.
+    {
+        PromptPeer tiny;
+        expect(tiny.init(g, 0, {1}, 1000, err), "mixed: init wider than the open chunk");
+        expect(tiny.set_layer(0, 0, d1.up[0], d1.dn[0], err), "mixed: tiny set layer");
+        expect(tiny.open_with_budget({peer_scratch_bytes(g, 3072)}, rows, err), "mixed: tiny open 37 rows");
+        expect(tiny.block_rows(0) == 64, "mixed: tiny 37-row chunk caps the rung at 64");
+        bool threw = false;
+        try {
+            tiny.launch(0, d0.lat, d0.ids, d0.rw, d0.norm, rows + 1, main_st);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        expect(threw, "mixed: a launch wider than the open chunk throws");
+        tiny.end(nullptr);
+        expect(tiny.failed(ferr), "mixed: the refused launch fails the peer");
+    }
     free_small_dev(d0);
     free_small_dev(d1);
     std::printf("mixed layout staging pipeline: ok\n");
