@@ -501,7 +501,7 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, int card, cons
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
-    L.colmajor_down = m_.tier() && m_.tier()->sparse_down();
+    L.colmajor_down = m_.tier(card) && m_.tier(card)->sparse_down();   // each card's tier decides its own layout
     const int pairs = rows * k;
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
                               w.ex_scr, w.ex_rows, stream_);
@@ -607,8 +607,8 @@ void Session::body_range(Work& w, int rows, int head, int64_t keys, bool window,
             const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa && !(ex && ex->peer());
             const auto finish = [&] {
                 Mx8 warm;
-                if (bi + 1 < blocks.size()) {
-                    const BlockWeights& next = blocks[bi + 1];
+                if (bi + 1 < blocks.size() && m_.card_of_block(bi + 1) == card) {   // not across a card boundary: the
+                    const BlockWeights& next = blocks[bi + 1];                       // next card's weights land in its L2
                     warm = next.b.kind == Kind::Gdp ? next.gdp.in : next.b.kind == Kind::Mlp ? next.up : next.sdsa.qkv;
                     if (overlap) warm.rows /= 4;   // leave bandwidth for the shared MLP
                 }

@@ -841,7 +841,7 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     if (l < 0 || l >= NL) throw std::runtime_error("mistral5 prompt experts: layer out of range");
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
+    const bool colmajor_dn = m_.tier(card_) && m_.tier(card_)->sparse_down();   // this card's tier, not card 0's
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
                     (int64_t) rows * g.n_used, out, st, colmajor_dn);
