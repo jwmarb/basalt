@@ -27,8 +27,9 @@ void test_index_helpers() {
     check(r0.begin == 0 && r0.end == 2 && r1.begin == 2 && r1.end == 4 && r2.begin == 4 && r2.end == 6,
           "card_block_range gives each card its contiguous range");
     check(block_owner(first, blocks, 0) == 0 && block_owner(first, blocks, 1) == 0 && block_owner(first, blocks, 2) == 1 &&
-              block_owner(first, blocks, 4) == 2 && block_owner(first, blocks, 5) == 2 && block_owner(first, blocks, 6) == -1,
-          "block_owner maps every block to its card");
+              block_owner(first, blocks, 3) == 1 && block_owner(first, blocks, 4) == 2 && block_owner(first, blocks, 5) == 2 &&
+              block_owner(first, blocks, 6) == -1,
+          "block_owner maps every block to its card, on both sides of each cut boundary");
 
     check(moe_lo_of(g, first, 0) == 0 && moe_lo_of(g, first, 1) == 1 && moe_lo_of(g, first, 2) == 2, "moe_lo_of per card");
     check(tier_block_layers(g, first, 0) == 1 && tier_block_layers(g, first, 1) == 1 && tier_block_layers(g, first, 2) == 1,
