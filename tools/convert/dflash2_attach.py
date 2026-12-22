@@ -1,4 +1,4 @@
-"""--drafter DIR --into PACK.basalt: a DFlash 2 block drafter joins a qwen4exp pack as the `dflash2` section.
+"""--drafter DIR --into PACK.basalt: a DFlash 2 block drafter joins a qwen4exp or mistral5 pack as the `dflash2` section.
 
 DIR holds the drafter's model.safetensors (a DFlash2DraftModel's BF16 tensors: fc, hidden_norm, norm, five layers with
 their two grouped convolutions, the candidate selector) and its config.json.  The section holds the tensors the engine
@@ -8,7 +8,8 @@ up, only together since the engine runs one product's matrices in one format, el
 the convolutions' kernel projections, the selector's projection and the rest BF16 as stored.  The drafter only shapes
 drafts (each is verified exactly), so its rounding changes speed, never output.
 meta.dflash2 records each tensor's type, where it lies (offsets from the start of the section), and the settings the engine runs it by: the
-block width, the mask token, the target layers whose completed outputs it reads, the sliding window, the attention's
+block width, the mask token, the target layers whose completed outputs it reads (a mistral5 pack's index its mixers,
+not its block_count), the sliding window, the attention's
 causality and the selector's rank and candidates.  The embedding and the head are the target's.  No other section moves,
 and --roll-back restores the pack bit for bit.
 """
@@ -43,6 +44,13 @@ def staged_file(folder: Path, prefix: str):
 
 def die(msg: str):
     raise SystemExit(f"convert: {msg}")
+
+
+def required(cfg: dict, key: str, where: str = ""):
+    """A required config value; a missing one names its key rather than raising KeyError."""
+    if key not in cfg or cfg[key] is None:
+        die(f"config.json lacks {where}{key}")
+    return cfg[key]
 
 
 def rope_theta(cfg: dict) -> float:
@@ -155,13 +163,22 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
     """meta.dflash2 for the drafter's file and config, checked against the target's widths."""
     if cfg.get("architectures") != ["DFlash2DraftModel"]:
         die(f"{path.parent}: config.json is not a DFlash2DraftModel's")
-    dc = cfg.get("dflash_config") or {}
-    layers = int(cfg["num_hidden_layers"])
-    H = int(cfg["hidden_size"])
+    dc = cfg.get("dflash_config")
+    if not isinstance(dc, dict):
+        die(f"{path.parent}: config.json lacks dflash_config")
+    layers = int(required(cfg, "num_hidden_layers"))
+    H = int(required(cfg, "hidden_size"))
     if H != hidden:
         die(f"the drafter is {H} wide, the target {hidden}")
     if int(cfg.get("vocab_size", 0)) != vocab:
         die(f"the drafter's vocabulary is {cfg.get('vocab_size')} tokens, the target's {vocab}")
+    mask = required(dc, "mask_token_id", "dflash_config.")
+    try:
+        mask = int(mask)
+    except (TypeError, ValueError):
+        die(f"dflash_config.mask_token_id {mask!r} is not an integer")
+    if not 0 <= mask < vocab:
+        die(f"dflash_config.mask_token_id {mask} is not in the drafter's vocabulary [0, {vocab})")
     for k in ("output_multiplier",):
         if float(dc.get(k, 1.0)) != 1.0:
             die(f"dflash_config.{k} is {dc[k]}; the engine runs 1.0")
@@ -178,7 +195,7 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
     if len(types) != layers or any(t != "sliding_attention" for t in types):
         die("the engine runs sliding-window layers only")
     theta = rope_theta(cfg)
-    targets = [int(x) for x in dc["target_layer_ids"]]
+    targets = [int(x) for x in required(dc, "target_layer_ids", "dflash_config.")]
     if not targets or any(not 0 <= t < n_layers - 1 for t in targets):
         die(f"target layers {targets} do not fit the target's {n_layers} layers")
     head, base = read_header(path)
@@ -195,20 +212,23 @@ def dflash2_record(path: Path, cfg: dict, hidden: int, vocab: int, n_layers: int
         die(f"{path} lacks drafter tensors: {', '.join(missing[:6])}{' ...' if len(missing) > 6 else ''}")
     if tensors["fc.weight"]["shape"] != [H, H * len(targets)]:
         die(f"fc.weight is {tensors['fc.weight']['shape']}, expected [{H}, {H * len(targets)}]")
+    block = dc.get("block_size") or required(cfg, "block_size")
     return {
         "section": SECTION, "format": "tensors", "layers": layers,
-        "block": int(dc.get("block_size") or cfg["block_size"]), "mask_token_id": int(dc["mask_token_id"]),
-        "target_layers": targets, "window": int(cfg["sliding_window"]), "causal": bool(cfg.get("is_causal", False)),
-        "heads": int(cfg["num_attention_heads"]), "kv_heads": int(cfg["num_key_value_heads"]),
-        "head_dim": int(cfg["head_dim"]), "ff": int(cfg["intermediate_size"]),
+        "block": int(block), "mask_token_id": mask,
+        "target_layers": targets, "window": int(required(cfg, "sliding_window")), "causal": bool(cfg.get("is_causal", False)),
+        "heads": int(required(cfg, "num_attention_heads")), "kv_heads": int(required(cfg, "num_key_value_heads")),
+        "head_dim": int(required(cfg, "head_dim")), "ff": int(required(cfg, "intermediate_size")),
         "rope_theta": theta, "eps": float(cfg.get("rms_norm_eps", 1e-6)),
-        "conv_group": int(dc["conv_group_size"]), "rank": int(dc["selector_rank"]), "top_k": int(dc["selector_top_k"]),
+        "conv_group": int(required(dc, "conv_group_size", "dflash_config.")),
+        "rank": int(required(dc, "selector_rank", "dflash_config.")),
+        "top_k": int(required(dc, "selector_top_k", "dflash_config.")),
         "tensors": {k: v for k, v in tensors.items() if k in want},
     }
 
 
 def add_dflash2(a, source_record=None) -> None:
-    """--drafter with --into: the drafter joins a qwen4exp pack that exists, whose other sections stay where and as they are."""
+    """--drafter with --into: the drafter joins a qwen4exp or mistral5 pack that exists, whose other sections stay where and as they are."""
     from model_file import ModelFile, append_section
     pack = Path(a.into)
     if not pack.is_file():
@@ -220,13 +240,21 @@ def add_dflash2(a, source_record=None) -> None:
     m = ModelFile(str(pack))
     meta = json.loads(m.read("meta"))
     kv = meta.get("gguf_kv") or {}
-    if kv.get("general.architecture") != "qwen4exp":
-        die(f"{pack} is no qwen4exp pack")
+    arch = kv.get("general.architecture")
+    if arch not in ("qwen4exp", "mistral5"):
+        die(f"{pack} is no qwen4exp or mistral5 pack; its general.architecture is {arch!r}")
     if SECTION in m.names() or meta.get("dflash2"):
         die(f"{pack} has a block drafter already")
-    vocab = len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) else int(kv.get("qwen4exp.vocab_size", 0))
-    rec = dflash2_record(src, json.loads(cfg_path.read_text()), int(kv["qwen4exp.embedding_length"]), vocab,
-                         int(kv["qwen4exp.block_count"]))
+    vocab = len(kv["tokenizer.ggml.tokens"]) if isinstance(kv.get("tokenizer.ggml.tokens"), list) \
+        else int(kv.get(f"{arch}.vocab_size", 0))
+    if arch == "mistral5":
+        pattern = kv.get("mistral5.layer_pattern")
+        if not isinstance(pattern, str) or not pattern:
+            die(f"{pack} records no mistral5.layer_pattern")
+        n_layers = sum(c in "M*" for c in pattern)   # the mixers target_layer_ids indexes, not block_count
+    else:
+        n_layers = int(kv["qwen4exp.block_count"])
+    rec = dflash2_record(src, json.loads(cfg_path.read_text()), int(kv[f"{arch}.embedding_length"]), vocab, n_layers)
     if source_record is not None:
         meta.setdefault("sources", []).append(source_record(src))
     with staged_file(pack.parent, ".dflash2-") as tmp:

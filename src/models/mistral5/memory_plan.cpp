@@ -6,11 +6,13 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/model/batch_rows.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "models/mistral5/session_internal.hpp"
+#include "models/mistral5/drafter.hpp"
 
 #include <algorithm>
 
@@ -81,8 +83,37 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     const Geometry& g = read.pack.geo;
+    core::Dflash2Config df_cfg;
+    core::Dflash2TargetShape df_shape;
+    bool df_active = false;
+    {
+        Drafter mode = Drafter::Mtp;
+        std::string derr;
+        if (const std::string e = check_drafter_pack(drafter_choice(), g.mtp_layers, !read.pack.dflash2.empty(), req.paths.front());
+            !e.empty()) {
+            p.reason = "mistral5: " + e;
+            return;
+        }
+        if (!parse_drafter(drafter_choice(), mode, derr)) {
+            p.reason = "mistral5: " + derr;
+            return;
+        }
+        if (dflash2_runs(mode, req.spec) && !read.pack.dflash2.empty()) {
+            int n_mixers = 0;
+            for (const Block& b : g.blocks)
+                if (b.kind == Kind::Gdp || b.kind == Kind::Sdsa) ++n_mixers;
+            df_shape = {g.n_embd, n_mixers};
+            if (!core::Dflash2Config::from_meta(read.pack.file.meta(), df_shape, read.pack.dflash2.bytes, df_cfg, derr)) {
+                p.reason = "mistral5: " + derr;
+                return;
+            }
+            df_active = true;
+        }
+    }
+    const int df_targets = df_active ? (int) df_cfg.targets.size() : 0;
+    const int df_drafts = df_active ? dflash2_drafts_for_spec(req.spec, df_cfg.block - 1) : 0;
     // the MTP block's experts are the pack's last layer: without the drafter nothing reads them (plan())
-    const bool mtp = g.mtp_layers > 0 && req.spec >= 2;
+    const bool mtp = mtp_runs(g.mtp_layers, req.spec, df_active);
     const int drafts = mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0;
     std::vector<ExpertLayer> experts = read.pack.experts;
     if (!mtp) experts.resize((size_t) g.n_moe);
@@ -95,6 +126,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.experts_total = (int64_t) layers * g.n_expert;
     for (const ExpertLayer& e : experts) p.experts_total_bytes += (uint64_t) g.n_expert * e.blob_bytes;
     p.host.available = ask.host_available;
+    const int df_slots = std::max(1, req.sessions);
+    const int df_batch_rows =
+        df_slots > 1 ? std::max(kRows, model::batch_window_rows(df_slots, df_drafts + 1, kBatchCap)) : 0;
+    const int df_window_rows = df_batch_rows > 0 ? df_batch_rows : kRows;
+    const uint64_t df_plan =
+        df_active ? core::Dflash2Drafter::plan_bytes(df_cfg, df_shape, df_slots, df_window_rows, read.pack.dflash2.bytes, 0) +
+                        core::Dflash2Drafter::bind_bytes(df_cfg, core::FileRange{}, g.n_embd, df_slots, false, g.n_vocab)
+                  : 0;
+    const uint64_t df_rings =
+        df_active ? (uint64_t) (df_slots - 1) * core::Dflash2Drafter::ring_set_bytes(df_cfg) : 0;
 
     model::CardMemory c;
     c.device = ask.cards[0].device;
@@ -157,9 +198,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             p.host.pinned += ImageEncoder::staged_bytes(g);
         }
     }
-    c.weights = d.bytes;
+    c.weights = d.bytes + df_plan;
 
-    const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
+    const Sizing sz = size_start(g, kv, mtp, drafts, df_drafts, df_targets, want, req, df_rings);
     const uint64_t slot = expert_slot(experts);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {

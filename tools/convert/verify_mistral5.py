@@ -5,7 +5,10 @@ tools/convert/convert.py --verify PACK --checkpoint DIR.
   * the release's files (names, sizes, fingerprints), `params.json` and `tekken.json` against what the meta records;
   * the tensor table against the plan the converter makes of the release (names, types, shapes, sizes, offsets);
   * every tensor of `gguf` and every expert of `experts` against the conversion repeated from the release (the roundings
-    are deterministic), the experts layout and the tokenizer sections against theirs.
+    are deterministic), the experts layout and the tokenizer sections against theirs;
+  * with --drafter DIR (the pack carries dflash2), the drafter's file against the meta, meta.dflash2's settings and
+    tensor set against the drafter's config.json, and every tensor of `dflash2` rounded again from it, the way
+    --drafter DIR --into built the section.
 Writes nothing; returns True when everything agrees. Needs numpy.
 """
 from __future__ import annotations
@@ -25,11 +28,26 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import checkpoint_mistral5 as M  # noqa: E402
 import convert_job  # noqa: E402
+import dflash2_attach as D  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile  # noqa: E402
 
+DRAFTER_SOURCE = "model.safetensors"
 
-def verify(pack: str, checkpoint: str, workers: int = 16) -> bool:
+
+def carries_drafter(meta: dict, names) -> bool:
+    """Whether the pack carries an attached DFlash 2 drafter: its section, its record, or its file among the sources."""
+    return D.SECTION in names or meta.get("dflash2") is not None \
+        or any(s.get("path") == DRAFTER_SOURCE for s in meta.get("sources", []))
+
+
+def source_matches(want: dict, path) -> bool:
+    """A file against a source record of it: its size and its fingerprint."""
+    return want["size"] == path.stat().st_size and \
+        want["fingerprint_sha256_first_last_64mib_and_size"] == convert_job.fingerprint(path)
+
+
+def verify(pack: str, checkpoint: str, drafter: str | None = None, workers: int = 16) -> bool:
     import hashlib
     import tokenizer
     t0 = time.time()
@@ -54,11 +72,27 @@ def verify(pack: str, checkpoint: str, workers: int = 16) -> bool:
 
     # the release the pack names
     have = {s["path"]: s for s in meta.get("sources", [])}
+    dsrc = None
+    if carries_drafter(meta, m.names()):
+        if drafter is None:
+            raise S.ConvertError(f"{pack} carries a {D.SECTION} section: verify it again with --drafter DIR, the "
+                                f"drafter release the section was built from")
+        dsrc = pathlib.Path(drafter) / DRAFTER_SOURCE
+        if not dsrc.is_file():
+            raise S.ConvertError(f"{drafter}: no {DRAFTER_SOURCE}")
+        s = have.pop(DRAFTER_SOURCE, None)
+        if s is None:
+            bad(f"drafter {DRAFTER_SOURCE}: not a source of the pack")
+        elif not source_matches(s, dsrc):
+            bad(f"drafter {DRAFTER_SOURCE}: differs from the source the pack records")
+        print(f"  drafter {dsrc}: the {DRAFTER_SOURCE} the pack records", flush=True)
+    elif drafter:
+        raise S.ConvertError(f"{pack} has no {D.SECTION} section: --drafter is not needed")
     for p in ck.files:
         s = have.pop(p.name, None)
         if s is None:
             bad(f"{p.name}: not a source of the pack")
-        elif s["size"] != p.stat().st_size or s["fingerprint_sha256_first_last_64mib_and_size"] != convert_job.fingerprint(p):
+        elif not source_matches(s, p):
             bad(f"{p.name}: differs from the source the pack records")
     for name in have:
         bad(f"{name}: a source of the pack the release lacks")
@@ -126,8 +160,117 @@ def verify(pack: str, checkpoint: str, workers: int = 16) -> bool:
             else:
                 same(name, fn(), gmap, goff + t["offset"])
         print(f"  gguf: {len(plan.items)} tensors repeated from the release", flush=True)
+    if dsrc is not None:
+        n = check_dflash2(meta, m, dsrc, bad)
+        print(f"  {D.SECTION}: {n} tensors rounded again from the drafter", flush=True)
     print(f"{'OK' if not problems else 'FAILED: %d problems' % len(problems)} ({time.time() - t0:.0f} s)")
     return not problems
+
+
+def target_geometry(meta: dict) -> tuple[int, int, int]:
+    """The target's hidden width, vocabulary and mixer count from the pack's meta, as --into read them."""
+    kv = meta.get("gguf_kv") or {}
+    arch = meta.get("arch")
+    hidden = int(kv[f"{arch}.embedding_length"])
+    tokens = kv.get("tokenizer.ggml.tokens")
+    vocab = len(tokens) if isinstance(tokens, list) else int(kv[f"{arch}.vocab_size"])
+    if arch == M.ARCH:
+        pattern = kv.get(f"{arch}.layer_pattern")
+        if not isinstance(pattern, str) or not pattern:
+            raise ValueError(f"meta.gguf_kv has no {arch}.layer_pattern")
+        n_layers = sum(c in "M*" for c in pattern)
+    else:
+        n_layers = int(kv[f"{arch}.block_count"])
+    return hidden, vocab, n_layers
+
+
+def check_dflash2(meta: dict, m: ModelFile, src: pathlib.Path, bad) -> int:
+    """The dflash2 section against the drafter release: meta.dflash2's settings and tensor set against the record
+    recomputed from the drafter's config.json, then every tensor read back from the source and rounded again with
+    dflash2_attach's own rounding (section_types, round_tensor), compared with the section's bytes at the offsets the
+    record names and checked for alignment, bounds and overlap.  Returns how many tensors were checked."""
+    rec = meta.get("dflash2")
+    if rec is None:
+        bad("dflash2: meta.dflash2 is null; the section has no record")
+        return 0
+    if D.SECTION not in m.names():
+        bad(f"dflash2: meta.dflash2 is present but the pack has no {D.SECTION} section")
+        return 0
+    expected = None
+    cfg_path = src.parent / "config.json"
+    if not cfg_path.is_file():
+        bad(f"dflash2: {src.parent} has no config.json to check the record against")
+    else:
+        try:
+            expected = D.dflash2_record(src, json.loads(cfg_path.read_text()), *target_geometry(meta))
+        except SystemExit as e:
+            bad(f"dflash2: {e}")
+        except (KeyError, ValueError, OSError) as e:
+            bad(f"dflash2: cannot read the drafter's config.json or the pack's geometry: {e}")
+    if expected is not None:
+        for key, want in expected.items():
+            if key in ("tensors", "bytes"):
+                continue
+            if rec.get(key) != want:
+                bad(f"dflash2: the record's {key} is {rec.get(key)!r}, the drafter's config gives {want!r}")
+    layers = expected["layers"] if expected is not None else rec.get("layers")
+    want_names = D.wanted(layers) if isinstance(layers, int) and layers > 0 else None
+    tensors = rec.get("tensors") or {}
+    if want_names is not None:
+        got_names = set(tensors)
+        for name in sorted(want_names - got_names):
+            bad(f"dflash2 {name}: the record lacks the tensor")
+        for name in sorted(got_names - want_names):
+            bad(f"dflash2 {name}: the record lists a tensor wanted() does not read")
+    else:
+        bad(f"dflash2: the record's layers is {layers!r}, not a positive integer")
+    head, base = D.read_header(src)
+    data = np.memmap(src, dtype=np.uint8, mode="r")
+    type_names = (want_names or set(tensors)) | (set(tensors) & set(head))
+    types = D.section_types({n: {"shape": head[n]["shape"]} for n in type_names if n in head})
+    dpath, doff, dsize = m.at(D.SECTION)
+    dmap = np.memmap(dpath, dtype=np.uint8, mode="r")
+    end = 0
+    spans = []
+    for name, t in tensors.items():
+        off, nb = t.get("offset"), t.get("bytes")
+        if not isinstance(off, int) or not isinstance(nb, int) or off < 0 or nb < 0:
+            bad(f"dflash2 {name}: the record's offset/bytes {off!r}/{nb!r} are not non-negative integers")
+            continue
+        if off % 256:
+            bad(f"dflash2 {name}: offset {off} is not 256-byte aligned")
+        if off + nb > dsize:
+            bad(f"dflash2 {name}: [{off}, {off + nb}) lies past the {dsize}-byte section")
+        spans.append((off, off + nb, name))
+        end = max(end, off + nb)
+        h = head.get(name)
+        if h is None:
+            bad(f"dflash2 {name}: the drafter's {DRAFTER_SOURCE} lacks it")
+            continue
+        if t.get("shape") != h["shape"]:
+            bad(f"dflash2 {name}: the record's shape {t.get('shape')!r}, the drafter's {h['shape']!r}")
+            continue
+        lo, hi = h["data_offsets"]
+        raw = np.asarray(data[base + lo:base + hi]).view(np.uint16)   # the source's BF16, as --into read it
+        blob, kind, scale = D.round_tensor(name, raw, h["shape"], types[name])
+        if t.get("type") != kind or nb != len(blob):
+            bad(f"dflash2 {name}: the record has {t.get('type')} {nb} bytes, the rounding gives {kind} {len(blob)}")
+            continue
+        if (scale is None) != (t.get("scale") is None) or scale != t.get("scale"):
+            bad(f"dflash2 {name}: the record's scale {t.get('scale')!r}, the rounding gives {scale!r}")
+            continue
+        want = dmap[doff + off:doff + off + nb]
+        if len(want) != len(blob) or not np.array_equal(np.frombuffer(blob, np.uint8), want):
+            bad(f"dflash2 {name}: bytes differ from the rounding of the drafter's tensor")
+    spans.sort()
+    for (_, a1, an), (b0, _, bn) in zip(spans, spans[1:]):
+        if b0 < a1:
+            bad(f"dflash2 {bn}: overlaps {an} at offset {b0}")
+    if end != rec.get("bytes"):
+        bad(f"dflash2: {end} bytes of tensors in a section of {rec.get('bytes')}")
+    if rec.get("bytes") != dsize:
+        bad(f"dflash2: the record says {rec.get('bytes')} bytes, the section has {dsize}")
+    return len(tensors)
 
 
 def bad_stop(problems):
@@ -140,9 +283,10 @@ def main():
     ap.add_argument("pack")
     ap.add_argument("--checkpoint", required=True, help="the release directory the pack was built from")
     ap.add_argument("--workers", type=int, default=16)
+    ap.add_argument("--drafter", help="the drafter release directory the pack's dflash2 section was built from")
     a = ap.parse_args()
     try:
-        sys.exit(0 if verify(a.pack, a.checkpoint, a.workers) else 1)
+        sys.exit(0 if verify(a.pack, a.checkpoint, a.drafter, a.workers) else 1)
     except S.ConvertError as e:
         print("error:", e, file=sys.stderr)
         sys.exit(1)

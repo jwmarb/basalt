@@ -716,8 +716,9 @@ int sessions(Context& context) {
     if (!o.dflash2.empty() && o.spec >= 2) {
         // tensor mode: the drafter runs whole on rank 0, from rank 0's taps (the stream is replicated on both ranks)
         const basalt::core::ModelGeometry& df_g = tp_on ? context.tp->g_full : g;
-        if (!dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), df_g, std::max(o.batch, 1),
-                          basalt::models::qwen4exp::window_rows(o), err, multi_gpu)) {
+        if (!dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), {df_g.n_embd, df_g.n_layers},
+                          std::max(o.batch, 1), basalt::models::qwen4exp::window_rows(o), basalt::kernels::kVerifyMaxT,
+                          err, multi_gpu)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }

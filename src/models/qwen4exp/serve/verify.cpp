@@ -7,6 +7,40 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/process.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
+
+namespace {
+
+// The block drafter reads the target's head and embedding through this view: qwen4exp's rows and the kernels that
+// score them (the Q8_0 bit planes' own kernel, or the native MMVQ), the int8 head's scales at its planes' end.
+void dflash2_head_logits(const basalt::core::Dflash2TargetView& h, const void* x_q8_1, float* out, int n_in, int n_out,
+                         int rows, void* stream) {
+    if (h.planes)
+        basalt::kernels::q80p_mmvq(h.weights, x_q8_1, out, n_in, n_out, rows, stream);
+    else
+        basalt::kernels::native_mmvq(h.type, h.weights, x_q8_1, out, n_in, n_out, rows, stream);
+}
+
+void dflash2_embed_rows(const int32_t* tokens, int64_t n_tok, float* out, void* stream) {
+    basalt::core::native_embed()->gather_dev(tokens, n_tok, out, stream);
+}
+
+basalt::core::Dflash2TargetView dflash2_view(const basalt::core::NativeHead& head, int64_t n_embd, int64_t n_vocab) {
+    basalt::core::Dflash2TargetView v;
+    v.loaded = head.loaded();
+    v.weights = head.weights();
+    v.type = head.type();
+    v.planes = head.planes();
+    v.i8_planes = static_cast<const uint8_t*>(head.i8p());
+    if (v.i8_planes != nullptr)
+        v.i8_scales = reinterpret_cast<const float*>(v.i8_planes + (((size_t) n_vocab * (size_t) n_embd + 15) & ~(size_t) 15));
+    v.logits = &dflash2_head_logits;
+    v.gather = basalt::core::native_embed() == nullptr ? nullptr : &dflash2_embed_rows;
+    return v;
+}
+
+}  // namespace
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -208,7 +242,7 @@ int Engine::init_verify() {
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o),
                   err, segment, single) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
-        (df_on && !dflash2.bind(multi_gpu ? &mtp_head : &native_head, n_vocab, err)) ||
+        (df_on && !dflash2.bind(dflash2_view(multi_gpu ? mtp_head : native_head, g.n_embd, n_vocab), n_vocab, err)) ||
         (dm_on && !dmtp.bind(&native_head, n_vocab, err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;

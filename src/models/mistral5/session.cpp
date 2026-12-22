@@ -18,6 +18,8 @@
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
 
+static_assert(kTapPromptRows == core::Dflash2Drafter::kTapRows, "the prompt lane matches the drafter's lane 1 rows");
+static_assert(kTapWindowRows == kBatchCap, "the window lane holds a batch window's rows");
 namespace {
 
 size_t q8_bytes(int64_t rows, int64_t K) { return (size_t) rows * (size_t) (K / 32) * 36; }
@@ -137,10 +139,11 @@ struct Own {
     float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
     float *logits = nullptr, *h_last = nullptr;
     int32_t* pick = nullptr;
+    float* df_taps = nullptr;
 };
 
 template <class A>
-void lay_own(Own& o, const Geometry& g, int rows, A&& a) {
+void lay_own(Own& o, const Geometry& g, int rows, int df_targets, A&& a) {
     const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
     const int ng = g.gdp_layers();
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
@@ -150,6 +153,7 @@ void lay_own(Own& o, const Geometry& g, int rows, A&& a) {
     o.logits = f((int64_t) rows * g.n_vocab);
     o.h_last = f((rows + 1) * E);   // the previous state followed by the window, contiguous for MTP history
     o.pick = (int32_t*) a(4 * 2 * rows);
+    if (df_targets > 0) o.df_taps = f(dflash2_tap_floats(g, df_targets));
 }
 
 // A bump allocator over a region (null: counting only), 256-byte aligned pieces.
@@ -181,10 +185,10 @@ void lay_draft_own(Drafts& d, A&& a) {
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
 }
 // The bytes of a session's fixed region.
-uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows) {
+uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows, int df_targets) {
     Bump b;
     Own o;
-    lay_own(o, g, rows, b);
+    lay_own(o, g, rows, df_targets, b);
     if (mtp) {
         Drafts d;
         lay_draft_own(d, b);
@@ -221,8 +225,8 @@ uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
     return sum;
 }
 
-uint64_t slot_bytes(const Geometry& g, bool mtp, int rows) {
-    return fixed_bytes(g, mtp, rows) + (64ull << 20);   // and its windows' graphs
+uint64_t slot_bytes(const Geometry& g, bool mtp, int rows, int df_targets) {
+    return fixed_bytes(g, mtp, rows, df_targets) + (64ull << 20);   // and its windows' graphs
 }
 
 // The batched drafter's rows (BatchScratch::dr), `rows` at most.
@@ -415,11 +419,12 @@ bool Session::init(std::string& err) {
         caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
     if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_};
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
-    uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R), err);
+    const int df_targets = m_.dflash2_tap_targets();
+    uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R, df_targets), err);
     if (!fixed) return false;
     Bump b{fixed, 0};
     Own o;
-    lay_own(o, g_, w_.R, b);
+    lay_own(o, g_, w_.R, df_targets, b);
     if (mtp) {
         const Drafts& d = m_.batch().draft;
         ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr, ds_.screen = d.screen;
@@ -428,6 +433,8 @@ bool Session::init(std::string& err) {
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     logits_ = o.logits, lp_ = m_.batch().lp, h_last_ = o.h_last, tap_ = h_last_ + g_.n_embd, pick_ = o.pick;
+    df_taps_ = o.df_taps;
+    dflash2_init_taps(df_targets);
     void* h = nullptr;
     if (cudaHostAlloc(&h, (size_t) kStage * 2 * w_.R * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
@@ -467,6 +474,11 @@ int64_t Session::keys_of(int64_t last) const {
 // block's caches of the positions whose next token is now known.
 bool Session::settle(int64_t pos, std::string& err) {
     if (pos == 0) {   // a new conversation
+        if (m_.dflash2_active()) {
+            m_.dflash2().forget_before(df_sess_, 0);
+            df_ctx_end_ = 0;
+            df_win_committed_ = false;
+        }
         win_rows_ = 0;
         mtp_next_ = 0;
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
@@ -487,6 +499,7 @@ bool Session::settle(int64_t pos, std::string& err) {
         return false;
     }
     const int n = (int) kept;
+    if (m_.dflash2_active() && !df_win_committed_ && !df_commit_lane0(n, win_pos_, err)) return false;
     m_.experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols();
@@ -521,12 +534,13 @@ bool Session::settle(int64_t pos, std::string& err) {
         mtp_next_ = to;
     }
     win_pos_ = pos;
+    df_win_committed_ = false;
     win_rows_ = 0;
     return true;
 }
 
-std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err) {
-    auto s = std::make_unique<Session>(model);
+std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, int slot, std::string& err) {
+    auto s = std::make_unique<Session>(model, slot);
     if (!s->init(err)) return nullptr;
     return s;
 }

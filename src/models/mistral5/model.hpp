@@ -5,6 +5,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/dflash2/dflash2.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -32,6 +33,9 @@ constexpr int kMaxDrafts = 3;
 // a subset draft head's spare rows (spec::DraftCtx), of which a prompt may take kDraftCtxPromptRows; the target's picks
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
+
+/// The pack's MXFP8 tensor type (GGML_TYPE_MXFP8).
+inline constexpr int kTypeMxfp8 = 46;
 
 /// An MXFP8 matrix (type 46) [rows][K] on the card.
 struct Mx8 {
@@ -123,6 +127,15 @@ public:
     int device() const { return device_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
+    /// --drafter dflash2: the pack's dflash2 section is loaded and sessions size and fill its taps.
+    bool dflash2_active() const { return dflash2_active_; }
+    /// The block drafter's runtime (--drafter dflash2): bound to this model's head and embedding in plan().
+    core::Dflash2Drafter& dflash2() { return dflash2_; }
+    const core::Dflash2Drafter& dflash2() const { return dflash2_; }
+    /// --drafter dflash2: the drafts a window offers (--spec minus the anchor, at most the drafter's drafts and kRows - 1).
+    int dflash2_drafts() const { return dflash2_drafts_; }
+    int dflash2_tap_targets() const { return dflash2_active_ ? (int) dflash2_.config().targets.size() : 0; }
+    const core::Dflash2Config& dflash2_config() const { return dflash2_.config(); }
     core::ExpertTier* tier() const { return tier_.get(); }
     TierExperts* experts() const { return experts_.get(); }
     /// The experts a prompt stages a layer (0: every expert is on the card) and the bytes of each slot.
@@ -167,6 +180,12 @@ private:
     bool pack_paired_downs(std::string& err);
     bool draft_vocab(std::string& err);
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
+    /// The pack's `dflash2` section onto the main card (dflash2_load.cpp): the shared core parses meta.dflash2 against
+    /// the geometry — its target layer ids index the mixers — and loads the tensors into `dflash2_`. Inactive: no flag,
+    /// no session memory sized for it; a pack with no `dflash2` key never reaches it.
+    bool load_dflash2(int window_rows, int batch_window_rows, std::string& err);
+    /// Binds `dflash2_` to this model's MXFP8 head and BF16 embedding (dflash2_load.cpp), after the head's rows are placed.
+    bool bind_dflash2(std::string& err);
 
     Pack pack_;
     model::ModelDesc desc_;
@@ -175,6 +194,9 @@ private:
     MtpWeights mtp_w_;
     bool mtp_ = false;
     int drafts_ = 0;
+    core::Dflash2Drafter dflash2_;   // the block drafter loaded from the pack's dflash2 section (inactive until bound)
+    bool dflash2_active_ = false;  // --drafter dflash2: sessions size and capture dflash2_ taps
+    int dflash2_drafts_ = 0;        // --drafter dflash2: the drafts after an anchor a window verifies
     std::vector<void*> dev_;
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
@@ -210,11 +232,13 @@ private:
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
 std::string& draft_vocab_file();
+/// --drafter as given (empty: mtp, the default), set while the flags are read; plan() validates it against the pack.
+std::string& drafter_choice();
 /// A session over `model`; null with `err` set.
-std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
+std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, int slot, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
-uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
+uint64_t slot_bytes(const Geometry& g, bool mtp, int rows, int df_targets);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
 uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context);
 
@@ -228,7 +252,8 @@ struct Sizing {
     int slots = 1, batch_rows = 0, verify_rows = kRows;
     uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
 };
-Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req);
+Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int df_drafts, int df_targets, int64_t context,
+                  const model::LoadRequest& req, uint64_t df_rings = 0);
 /// The bytes of the largest expert slot (256-byte aligned) of the layers the tier holds.
 uint64_t expert_slot(const std::vector<ExpertLayer>& layers);
 /// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve) for `sizing` at `context`.

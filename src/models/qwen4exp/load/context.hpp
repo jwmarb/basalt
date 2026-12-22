@@ -6,7 +6,9 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "dense_i8.hpp"
 #include "helpers.hpp"
-#include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/dflash2/dflash2.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
 namespace basalt::models::qwen4exp::generate {

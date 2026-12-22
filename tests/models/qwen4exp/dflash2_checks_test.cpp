@@ -1,7 +1,7 @@
 // tests/models/qwen4exp/dflash2_checks_test.cpp - what the DFlash 2 loader accepts from a pack: a tensor's span (wrapping,
 // negative, odd or outside the section is refused), the projection shapes it can round, the drafter shapes inside the
 // planner's limits and those its section can hold (host only, no pack file).
-#include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
+#include "basalt/dflash2/dflash2_checks.hpp"
 
 #include <cstdio>
 #include <string>

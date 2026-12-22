@@ -404,17 +404,19 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
     const int sessions = std::max(o.batch, 1);
     k.dflash2 = !k.srcs.dflash2.empty() && (o.drafter.empty() || o.drafter == "dflash2") && (!o.spec_given || o.spec >= 2);
     if (k.dflash2) {
-        if (!core::Dflash2Config::from_meta(meta, g, k.srcs.dflash2.bytes, k.dc, err)) return refuse(err);
+        if (!core::Dflash2Config::from_meta(meta, {g.n_embd, g.n_layers}, k.srcs.dflash2.bytes, k.dc, err)) return refuse(err);
         const core::Json* d2 = meta.get("dflash2");
         k.dflash2_book = tensor_bytes(d2 ? d2->get("tensors") : nullptr, "candidate_selector.predecessor_codebook");
-        k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, g, sessions, window_rows(o), k.srcs.dflash2.bytes, head);
+        k.dflash2_all = core::Dflash2Drafter::plan_bytes(k.dc, {g.n_embd, g.n_layers}, sessions, window_rows(o),
+                                                      k.srcs.dflash2.bytes, head);
     }
     k.has_mtp = !k.srcs.mtp_dense.empty() && !k.srcs.mtp_dense_index.empty() && !k.srcs.mtp_experts.empty() && !k.dflash2;
     if (k.has_mtp) k.draft = core::MtpDrafter::draft_geometry(core::MtpFiles::from(k.srcs), g);
     const bool mtp_on = k.has_mtp && o.plan_spec >= 2;
     if (mtp_on && !split && !core::MtpDrafter::plan_bytes(core::MtpFiles::from(k.srcs), k.draft, k.mtp_layer, err)) return refuse(err);
     if (o.serve && k.dflash2)
-        k.draft_bind = core::Dflash2Drafter::bind_bytes(k.dc, k.srcs.mtp_draft_vocab, g.n_embd, sessions, k.head_form, k.n_vocab);
+        k.draft_bind = core::Dflash2Drafter::bind_bytes(k.dc, k.srcs.mtp_draft_vocab, g.n_embd, sessions, k.head_form.i8,
+                                                      k.n_vocab);
     else if (mtp_on)
         k.draft_bind = core::MtpDrafter::bind_bytes(core::MtpFiles::from(k.srcs), g.n_embd, o.plan_spec, k.head_form, k.n_vocab);
 }

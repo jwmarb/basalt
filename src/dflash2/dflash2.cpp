@@ -1,5 +1,5 @@
-// src/models/qwen4exp/decode/dflash2.cpp - the DFlash2 drafter's runtime: bind, commit, draft and take.
-#include "basalt/models/qwen4exp/decode/dflash2.hpp"
+// src/dflash2/dflash2.cpp - the DFlash2 drafter's runtime: bind, commit, draft and take.
+#include "basalt/dflash2/dflash2.hpp"
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/diag.hpp"
@@ -10,15 +10,12 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/log.hpp"
-#include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
-#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/dflash2/dflash2_checks.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -89,51 +86,63 @@ int Dflash2Drafter::tap_slot(int64_t l) const {
     return -1;
 }
 
-// the native head's logits for `rows` quantized rows: a Q8_0 head held as bit planes is read by its own kernel
+// the target head's logits for `rows` quantized rows, through the bound view's kernel
 void Dflash2Drafter::head_logits(const void* x_q8_1, int rows, cudaStream_t s) {
-    if (head_->planes())
-        kernels::q80p_mmvq(head_->weights(), x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
-    else
-        kernels::native_mmvq(head_->type(), head_->weights(), x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
+    target_.logits(target_, x_q8_1, logits_, (int) n_embd_, (int) n_vocab_, rows, s);
 }
 
 uint64_t Dflash2Drafter::bind_bytes(const Dflash2Config& c, const FileRange& vocab, int64_t n_embd, int sessions,
-                                    const NativeHead::Form& head, int64_t n_vocab) {
-    if (head.i8 && n_embd == kernels::head_topk::kHidden && c.top_k <= kernels::head_topk::kTop)
+                                    bool head_i8, int64_t n_vocab) {
+    if (head_i8 && n_embd == kernels::head_topk::kHidden && c.top_k <= kernels::head_topk::kTop)
         return Dflash2VocabMap::plan_bytes(vocab, n_vocab, c.top_k, c.block * std::min(std::max(sessions, 1), kBatchSlots));
     return (uint64_t) c.block * (uint64_t) n_vocab * 4 + kernels::row_logprobs_scratch_floats(c.block, (int) n_vocab) * 4;
 }
 
-bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& err) {
-    if (head == nullptr || !head->loaded() || (head->i8p() == nullptr && !kernels::native_mmvq_supported(head->type()))) {
+bool Dflash2Drafter::bind(const Dflash2TargetView& target, int64_t n_vocab, std::string& err) {
+    if (!target.loaded ||
+        (target.i8_planes == nullptr && (target.logits == nullptr || !kernels::native_mmvq_supported(target.type)))) {
         err = "dflash2: the target's head is not in a form the drafter reads";
         return false;
     }
-    if (native_embed() == nullptr) { err = "dflash2: the target's embedding is not the native table"; return false; }
+    if (target.gather == nullptr) { err = "dflash2: the target's embedding is not the native table"; return false; }
     if (sel_rows_ != n_vocab) { err = "dflash2: the selector's vocabulary is not the target's"; return false; }
-    head_ = head;
-    destroy_batch_graphs();
-    mask_x_set_ = false;   // the mask rows again from the embedding bound now
-    n_vocab_ = n_vocab;
+    if (!dflash2_mask_in_vocab(c_.mask_id, n_vocab)) {
+        err = "dflash2: the mask token " + std::to_string(c_.mask_id) + " is outside the target's vocabulary of " +
+              std::to_string(n_vocab);
+        return false;
+    }
     bool ok = true;
     const int B = c_.block;
-    if (head->i8p() != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop) {
+    if (target.i8_planes != nullptr && n_embd_ == kernels::head_topk::kHidden && c_.top_k <= kernels::head_topk::kTop) {
         // the int8 rows' 16 best per column, no logits: over the draft vocabulary's rows and the context rows when the pack
         // lists one, else over every row
         if (!vocab_map_.init(vocab_, n_vocab, c_.top_k, "dflash2", err)) return false;
         const int64_t scored = vocab_map_.on() ? vocab_map_.rows() : n_vocab;
-        topk_scr_ = dev(kernels::head_topk::scratch_bytes(scored, rows_max_), ok);
+        void* topk = dev(kernels::head_topk::scratch_bytes(scored, rows_max_), ok);
         if (!ok) { err = "dflash2: out of device memory for the head's top-k scratch"; return false; }
-        i8_planes_ = static_cast<const uint8_t*>(head->i8p());
-        i8_scales_ = reinterpret_cast<const float*>(i8_planes_ + (((size_t) n_vocab * (size_t) n_embd_ + 15) & ~(size_t) 15));
+        target_ = target;
+        target_bound_ = true;
+        n_vocab_ = n_vocab;
+        destroy_batch_graphs();
+        mask_x_set_ = false;   // the mask rows again from the embedding bound now
+        topk_scr_ = topk;
+        i8_planes_ = target.i8_planes;
+        i8_scales_ = target.i8_scales;
         return true;
     }
-    if (head->weights() == nullptr) { err = "dflash2: the int8 head's top-k takes a 2048-wide model and top_k 16 or less"; return false; }
+    if (target.weights == nullptr) { err = "dflash2: the int8 head's top-k takes a 2048-wide model and top_k 16 or less"; return false; }
     // the other heads score the whole vocabulary: a list given on its own (--draft-vocab) is refused, not ignored
     if (vocab_.held) { err = "dflash2: --draft-vocab: this head scores the whole vocabulary"; return false; }
-    logits_ = (float*) dev((size_t) B * n_vocab * 4, ok);
-    lp_scr_ = (float*) dev(kernels::row_logprobs_scratch_floats(B, (int) n_vocab) * 4, ok);
+    float* logits = (float*) dev((size_t) B * n_vocab * 4, ok);
+    float* lp_scr = (float*) dev(kernels::row_logprobs_scratch_floats(B, (int) n_vocab) * 4, ok);
     if (!ok) { err = "dflash2: out of device memory for the head's rows"; return false; }
+    target_ = target;
+    target_bound_ = true;
+    n_vocab_ = n_vocab;
+    destroy_batch_graphs();
+    mask_x_set_ = false;
+    logits_ = logits;
+    lp_scr_ = lp_scr;
     return true;
 }
 
@@ -189,16 +198,9 @@ uint64_t Dflash2Drafter::ring_set_bytes(const Dflash2Config& c) {
     return (uint64_t) c.layers * 2 * (uint64_t) ring_cells(c) * (uint64_t) c.n_kv * (uint64_t) c.head_dim * 2;
 }
 
-void Dflash2Drafter::forget_before(int sess, int64_t pos) {
-    std::lock_guard<std::mutex> guard(from_mu_);
-    if (sess >= 0 && (size_t) sess < from_.size()) from_[(size_t) sess] = std::max<int64_t>(pos, 0);
-}
+void Dflash2Drafter::forget_before(int sess, int64_t pos) { floors_.forget_before(sess, pos); }
 
-void Dflash2Drafter::skip_prompt_gap(int sess, int64_t tail) {
-    std::lock_guard<std::mutex> guard(from_mu_);
-    if (sess >= 0 && (size_t) sess < from_.size() && from_[(size_t) sess] > 0)
-        from_[(size_t) sess] = std::max(from_[(size_t) sess], tail);
-}
+void Dflash2Drafter::skip_prompt_gap(int sess, int64_t tail) { floors_.skip_prompt_gap(sess, tail); }
 
 bool Dflash2Drafter::rings_for(int sess, std::string& err) {
     if (sess < 0 || (size_t) sess >= rings_.size()) {
@@ -246,7 +248,7 @@ bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cu
         }
         return true;
     }
-    { std::lock_guard<std::mutex> guard(from_mu_); from_[(size_t) sess] = std::min(from_[(size_t) sess], pos); }
+    floors_.commit(sess, pos);
     Lane& ln = lane_[lane];
     if (lane == 1) s = own_;
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
@@ -324,25 +326,22 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
             err = "dflash2: a commit's windows are not in row order";
             return false;
         }
-    {
-        std::lock_guard<std::mutex> guard(from_mu_);
-        for (int i = 0; i < count; ++i)
-            if (n[i] > 0) from_[(size_t) sess[i]] = std::min(from_[(size_t) sess[i]], pos[i]);
-    }
+    for (int i = 0; i < count; ++i)
+        if (n[i] > 0) floors_.commit(sess[i], pos[i]);
     Lane& ln = lane_[0];
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
     if (ln.at + T > (int64_t) kStages * ln.rows) {
-        if (lane0_ev_recorded_ && lane0_ev_ != nullptr) {
-            const cudaError_t q = cudaEventQuery(lane0_ev_);
-            if (q == cudaErrorNotReady) {
-                if (cudaEventSynchronize(lane0_ev_) != cudaSuccess) {
-                    err = "dflash2: waiting on prior lane-0 work failed";
-                    return false;
-                }
-            } else if (q != cudaSuccess) {
-                err = "dflash2: querying prior lane-0 event failed";
-                return false;
-            }
+        // rewriting h_pos below must wait for every copy that still reads it: the caller's stream (which joins
+        // commit_after's early stream) and the last recorded lane-0 event if one ran on another stream
+        if (cudaStreamSynchronize(s) != cudaSuccess) {
+            err = "dflash2: waiting on prior lane-0 work failed";
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (lane0_ev_recorded_ && lane0_ev_ != nullptr && cudaEventSynchronize(lane0_ev_) != cudaSuccess) {
+            err = "dflash2: waiting on prior lane-0 work failed";
+            (void) cudaGetLastError();
+            return false;
         }
         ln.at = 0;
     }
@@ -510,7 +509,7 @@ void Dflash2Drafter::head_pick(cudaStream_t s, const kernels::CandidateDraw* dra
 // layer k - 1 past its attention and then layer k up to its attention, or the head after the last layer.
 void Dflash2Drafter::part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in) {
     kernels::PdlScope pdl(true, true);   // each kernel may start while the one before it finishes; the first follows a graph
-    if (k == 0) native_embed()->gather_dev(tok_, 1, x_, s);   // rows 1 .. B - 1: the mask rows, copied in by draft
+    if (k == 0) target_.gather(tok_, 1, x_, s);   // rows 1 .. B - 1: the mask rows, copied in by draft
     else post_attn(k - 1, s);
     if (k < c_.layers) pre_attn(k, s);
     else head_pick(s, draw_in);
@@ -549,7 +548,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     ++launch_gen_;
     batch_count_ = 0;
     batch_failed_ = false;
-    if (sess < 0 || (size_t) sess >= rings_.size() || head_ == nullptr) {
+    if (sess < 0 || (size_t) sess >= rings_.size() || !target_bound_) {
         err = "dflash2: a draft for a session the drafter does not hold";
         return false;
     }
@@ -564,7 +563,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     if (!mask_x_set_) {   // the mask rows once: a draft gathers only its anchor
         const std::vector<int32_t> mk((size_t) D1, c_.mask_id);
         if (!draft_ok(cudaMemcpyAsync(tok_ + 1, mk.data(), (size_t) D1 * 4, cudaMemcpyHostToDevice, s), err)) return false;
-        native_embed()->gather_dev(tok_ + 1, D1, mask_x_, s);
+        target_.gather(tok_ + 1, D1, mask_x_, s);
         mask_x_set_ = true;
     }
     // the anchor, then 3 positions a row, in one copy (the mask rows' ids at tok_ + 1 are used once, above)
@@ -595,7 +594,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         gs.window = c_.window;
         gs.cap = cap_;
         gs.causal = c_.causal;
-        { std::lock_guard<std::mutex> guard(from_mu_); gs.min_pos = std::min(from_[(size_t) sess], pos); }
+        gs.min_pos = floors_.attention_floor(sess, pos);
         // one segment: every split of the context the plain layout gives (a batch draft's many segments take the wide one)
         kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, nullptr, s, false,
                                       static_cast<uint16_t*>(act_));
@@ -612,14 +611,14 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
 }
 
 int Dflash2Drafter::batch_block(int count) const {
-    const int rows = basalt::kernels::kVerifyMaxT / std::max(1, count);
-    const int per = rows >= 2 && basalt::kernels::kVerifyMaxT % std::max(1, count) != 0 ? rows + 1 : rows;
+    const int rows = batch_window_rows_ / std::max(1, count);
+    const int per = rows >= 2 && batch_window_rows_ % std::max(1, count) != 0 ? rows + 1 : rows;
     return std::max(2, std::min(c_.block, 1 + per));
 }
 
 bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s,
                                  std::string& err, const kernels::CandidateDraw* draws, int out_bank) {
-    if (head_ == nullptr || !batch_plan_valid(sess, count)) {
+    if (!target_bound_ || !batch_plan_valid(sess, count)) {
         err = "dflash2: invalid batch draft slots or missing head";
         return false;
     }
@@ -668,7 +667,7 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
     const int groups = (int) (N / c_.conv_group);
     int32_t* ht = h_meta_ + (size_t) 4 * B * out0;
     if (!draft_ok(cudaMemcpyAsync(tok_, ht, (size_t) RB * 4 * 4, cudaMemcpyHostToDevice, s), err)) return false;
-    native_embed()->gather_dev(tok_, RB, x_, s);
+    target_.gather(tok_, RB, x_, s);
     const int32_t* pos3 = tok_ + RB;
     kernels::WindowSegs segs;
     segs.n = count;
@@ -717,8 +716,7 @@ bool Dflash2Drafter::emit_draft_pass(const int* sess, const int64_t* pos, int co
             g.window = c_.window;
             g.cap = cap_;
             g.causal = c_.causal;
-            { std::lock_guard<std::mutex> guard(from_mu_);
-              g.min_pos = use_pos_dev ? 0 : std::min(from_[(size_t) sess[i]], pos[i]); }
+            g.min_pos = use_pos_dev ? 0 : floors_.attention_floor(sess[i], pos[i]);
             g.pos_dev = use_pos_dev ? pos3 + (size_t) (i * B) * 3 : nullptr;
         }
         kernels::attn_qk_prepare_segs(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3, c_.n_head, c_.n_kv, qo_, ps, s,
@@ -794,11 +792,9 @@ bool Dflash2Drafter::draft_pass(const int* sess, const int32_t* anchor, const in
     bool pos_ok = true;
     for (int i = 0; i < count; ++i) {
         if (pos[i] < 0 || pos[i] + B > INT_MAX) pos_ok = false;
-        // pos_ok gates the unclamped graph path (emit_draft_pass runs with min_pos=0 there), so this
-        // read must hold from_mu_ like every other from_ access: a concurrent skip_prompt_gap (read
-        // worker) or forget_before (slot checkpoint) can raise from_[sess] for the same session.
-        { std::lock_guard<std::mutex> guard(from_mu_);
-          if (from_[(size_t) sess[i]] > 0 && pos[i] - c_.window < from_[(size_t) sess[i]]) pos_ok = false; }
+        // pos_ok gates the unclamped graph path (emit_draft_pass runs with min_pos=0 there), so a concurrent
+        // skip_prompt_gap or forget_before that raised the session's floor must keep its window off that path.
+        if (!floors_.window_clear(sess[i], pos[i], c_.window)) pos_ok = false;
         for (int t = 0; t < B; ++t) {
             ht[i * B + t] = t == 0 ? anchor[i] : c_.mask_id;
             int32_t* p3 = hp + (size_t) (i * B + t) * 3;

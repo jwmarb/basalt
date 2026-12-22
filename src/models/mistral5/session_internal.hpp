@@ -19,6 +19,7 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/model.hpp"
 
+#include "models/mistral5/dflash2_taps.hpp"
 #include <cuda_runtime.h>
 
 #include <limits>
@@ -124,7 +125,7 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
 
 class Session final : public model::BatchSession {
 public:
-    explicit Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
+    explicit Session(Mistral5Model& m, int slot = 0) : m_(m), g_(m.geo()), df_sess_(slot) {}
     ~Session() override;
     bool init(std::string& err);
 
@@ -140,7 +141,10 @@ public:
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
-    int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
+    int max_window() const override {
+        if (m_.dflash2_active()) return m_.dflash2_drafts() > 0 ? m_.dflash2_drafts() + 1 : 1;
+        return m_.drafts() > 0 ? m_.drafts() + 1 : 1;
+    }
     int max_verify_window() const override { return w_.R; }
     int max_lookup_window() const override {
         return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
@@ -188,6 +192,8 @@ public:
     /// The slots' drafts in one chain, a row a slot (the window kernels: each row's picks are its own chain's).
     model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                               int count) override;
+    /// After a window: the rows it keeps join the block drafter's context (--drafter dflash2).
+    model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override;
 
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
@@ -247,7 +253,10 @@ private:
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
-    void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
+    void body(Work& w, int rows, int head, int64_t keys, bool window, TapSlice tap, int only_block = -1);
+    // session_dflash2_taps.cpp: the DFlash 2 target taps (dflash2_taps.hpp).
+    void dflash2_init_taps(int df_targets);
+    void df_capture_block(const float* streams, int block, int rows, bool window, TapSlice tap);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
@@ -271,7 +280,20 @@ private:
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     void draft_chain(int n, int64_t keys);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
-    model::Result draft_ready(int64_t pos, int& n);
+    model::Result mtp_draft_ready(int64_t pos, int& n);
+    model::Result mtp_draft_begin(int32_t anchor, int64_t pos, int n);
+    model::Result mtp_draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need);
+    model::Result mtp_draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
+                                  int count);
+    // session_dflash2.cpp: the block drafter's session hooks, and the virtual draft hooks' dispatch
+    bool df_rings(std::string& err);
+    bool df_commit_lane0(int n, int64_t pos, std::string& err);
+    bool df_commit_prompt(int64_t tail, int nt, bool gap, std::string& err);
+    model::Result dflash2_draft_ready(int64_t pos, int& n);
+    model::Result dflash2_draft_begin(int32_t anchor, int64_t pos, int n);
+    model::Result dflash2_draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need);
+    model::Result dflash2_draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos,
+                                      const int* n, int count);
     void draft_rows(int rows, int n, int64_t keys);
 
     Mistral5Model& m_;
@@ -323,6 +345,18 @@ private:
     int64_t lookups_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
+    // DFlash 2 target taps: [row][slot][n_embd] fp32, lane 0 a window (kTapWindowRows rows), lane 1 a prompt chunk
+    // (kTapPromptRows rows); null with zero bytes unless --drafter dflash2.
+    float* df_taps_ = nullptr;
+    int64_t df_ld_ = 0;
+    int df_slots_ = 0;
+    std::vector<int> df_ref_;          // per target slot: the Geometry::blocks index it captures after, or -1
+    int df_sess_ = 0;                 // this session's ring session id (its slot)
+    bool df_win_committed_ = false;   // the last window's kept rows are in the drafter's rings
+    int64_t df_ctx_end_ = 0;          // one past the last position committed to the drafter's rings
+    int df_pending_ = 0;              // drafts draft_begin requested, read by draft_end
+    int df_batch_i_ = -1;             // its row in the batch pass's launch, -1 when solo
+    uint64_t df_batch_gen_ = 0;       // the batch pass's launch generation, 0 when solo
     bool any_head_ = false;
 };
 

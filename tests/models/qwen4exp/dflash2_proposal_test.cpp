@@ -1,4 +1,4 @@
-#include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/dflash2/dflash2.hpp"
 
 #include <algorithm>
 #include <cstdio>

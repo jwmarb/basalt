@@ -10,7 +10,7 @@
 // The T1 conditioner: the MTP's hidden h_mtp (the row that proposed T1), RMS-normed and passed through a low-rank pair,
 // gives a delta added to T1's embedding before the streams replicate.
 //
-// Its context is the target's, as decode/dflash2.hpp describes it (taps, fc, hidden_norm, per layer k / v rings): the
+// Its context is the target's, as basalt/dflash2/dflash2.hpp describes it (taps, fc, hidden_norm, per layer k / v rings): the
 // sliding layers keep `window` positions, the full-attention layers the whole context (`ctx_cells`).  Rows
 // scored_first .. scored_last (each predicting the successor of the row before it) are scored by the target's head and the
 // selector's walk, which starts from T1.  Without a bound head the block forward still runs (`draft_core`) and only the
@@ -19,7 +19,7 @@
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_gemm.hpp"
-#include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
+#include "basalt/dflash2/dflash2_vocab_map.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 

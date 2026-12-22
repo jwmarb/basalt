@@ -221,6 +221,11 @@ add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_dir
   src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp src/core/tier_reports.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
+# ---- dflash2: the DFlash 2 block drafter core, shared by the models that run it (config, byte plan, load and
+# runtime; a model binds its own head and embedding through the view in basalt/dflash2/dflash2.hpp) ----
+add_library(dflash2 STATIC src/dflash2/dflash2.cpp src/dflash2/dflash2_load.cpp)
+target_include_directories(dflash2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+target_link_libraries(dflash2 PUBLIC core model model_file kernels kernels_tile window_gemm ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
 include(src/models/qwen4exp/qwen4exp.cmake)
 endif()

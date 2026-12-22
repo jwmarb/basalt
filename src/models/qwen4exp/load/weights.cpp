@@ -7,7 +7,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include <cuda_runtime.h>
-#include "basalt/models/qwen4exp/decode/dflash2.hpp"
+#include "basalt/dflash2/dflash2.hpp"
 #include "basalt/models/qwen4exp/decode/dmtp.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -62,11 +62,12 @@ int weights(Context& context) {
     uint64_t df_bytes = 0;
     if (planned && !o.dflash2.empty() && o.spec >= 2) {
         basalt::core::Dflash2Config dc;
-        if (!basalt::core::Dflash2Config::from_meta(context.model_file->meta(), g, srcs.dflash2.bytes, dc, err)) {
+        if (!basalt::core::Dflash2Config::from_meta(context.model_file->meta(), {g.n_embd, g.n_layers}, srcs.dflash2.bytes, dc,
+                                                         err)) {
             basalt::log::error("basalt generate", "%s", err.c_str());
             return 1;
         }
-        df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1),
+        df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, {g.n_embd, g.n_layers}, std::max(o.batch, 1),
                                                             basalt::models::qwen4exp::window_rows(o), srcs.dflash2.bytes,
                                                             head_bytes);
     }

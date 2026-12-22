@@ -1,10 +1,10 @@
-// include/basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp - device id map and context-row upload staging for a block
+// include/basalt/dflash2/dflash2_vocab_map.hpp - device id map and context-row upload staging for a block
 // drafter's int8 top-k head (shared by DFlash 2 and DMTP).
 #pragma once
 
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/log.hpp"
-#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
+#include "basalt/dflash2/dflash2_vocab.hpp"
 
 #include <cuda_runtime.h>
 

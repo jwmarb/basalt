@@ -14,9 +14,9 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
-
 namespace basalt::models::mistral5 {
 namespace {
 
@@ -242,6 +242,24 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
         }
     }
 }
+// The DFlash 2 post-block tap: out[r][col0 + i] = float(bf16((s0 + s1 + s2) * (1/3))) over the three streams of row r.
+__device__ __forceinline__ void streams_mean_stage(const float* __restrict__ streams, float* __restrict__ out, int rows,
+                                                      int width, int64_t ld, int col0, int block, int nblocks, int tid,
+                                                      int nthr) {
+    bk::pdl_wait();
+    const int64_t n = (int64_t) rows * width;
+    for (int64_t idx = (int64_t) block * nthr + tid; idx < n; idx += (int64_t) nblocks * nthr) {
+        const int r = (int) (idx / width), c = (int) (idx % width);
+        const float* x = streams + (size_t) r * kStreams * (size_t) width + (size_t) c;
+        const float m = (x[0] + x[(size_t) width] + x[2 * (size_t) width]) * (1.f / 3.f);
+        out[(size_t) r * (size_t) ld + (size_t) col0 + (size_t) c] = bk::f32_from_bf16(bk::bf16_from_f32(m));
+    }
+}
+__global__ void streams_mean_kernel(const float* __restrict__ streams, float* __restrict__ out, int rows, int width,
+                                    int64_t ld, int col0) {
+    streams_mean_stage(streams, out, rows, width, ld, col0, (int) blockIdx.x, (int) gridDim.x, (int) threadIdx.x,
+                       (int) blockDim.x);
+}
 
 // y = relu(cap tanh(x / cap))^2 and its q8_1 codes: a warp a block of 32 values
 __global__ void relu2_q8_1_kernel(const float* __restrict__ x, float* __restrict__ y, Q81* __restrict__ yq, int64_t n,
@@ -284,6 +302,17 @@ void stream_step(float* streams, const float* update, const float* update2, cons
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("mistral5 stream_step: ") + cudaGetErrorString(e));
+}
+
+void streams_mean(const float* streams, int rows, int width, float* out, int64_t ld, int col0, void* stream) {
+    if (rows <= 0) return;
+    if (width <= 0 || col0 < 0 || ld < (int64_t) col0 + width)
+        throw std::runtime_error("mistral5 streams_mean: width or out stride");
+    const int64_t n = (int64_t) rows * width;
+    const unsigned blocks = (unsigned) std::min<int64_t>((n + 255) / 256, 65535);
+    bk::launch_pdl(streams_mean_kernel, dim3(blocks), dim3(256), 0, (cudaStream_t) stream, streams, out, rows, width, ld, col0);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("mistral5 streams_mean: ") + cudaGetErrorString(e));
 }
 
 }  // namespace basalt::models::mistral5

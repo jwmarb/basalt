@@ -100,7 +100,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
-        body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
+        body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, dflash2_tap_window_slice(v.w.rows));
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -121,6 +121,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     win_rows_ = sg.rows;
     win_row0_ = sg.row0;
     win_tok_.assign(r.tokens, r.tokens + r.n_tokens);
+    df_win_committed_ = false;
     lookups_ += (int64_t) sg.rows * g_.n_used * g_.n_moe;
     const int h = v.head[i];
     head_rows_ = h;

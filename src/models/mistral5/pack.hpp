@@ -78,6 +78,10 @@ struct Pack {
     std::map<std::string, TensorRef> tensors;
     std::vector<ExpertLayer> experts;      ///< per MoE layer, the MTP block's last when it has one
     core::FileRange experts_range;
+    /// The `dflash2` section of a DFlash 2 block drafter (empty: the pack names none). open_pack takes the range when
+    /// meta has the key; Mistral5Model::load_dflash2 (dflash2_load.cpp) checks meta.dflash2 against the geometry and
+    /// places its tensors on the card there. The drafter is inactive: nothing reads what it placed yet.
+    core::FileRange dflash2;
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);

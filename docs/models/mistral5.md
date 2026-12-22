@@ -25,6 +25,16 @@ python3 tools/convert/convert.py \
 
 `--no-vision` leaves the image encoder out. The pack is 55.15 GiB with vision.
 
+A DFlash 2 block drafter attaches to a built pack as its `dflash2` section:
+
+```sh
+python3 tools/convert/convert.py --drafter DFLASH2_DIR --into models/Mistral-5-Nano-Preview-MXFP4.basalt --undo-dir UNDO
+```
+
+`--roll-back --into models/Mistral-5-Nano-Preview-MXFP4.basalt --undo-dir UNDO` restores the pack;
+`convert.py --verify PACK --checkpoint Mistral-5-Nano-Preview --drafter DFLASH2_DIR` checks the section against the
+drafter ([model file](../model-file/mistral5.md#sections)).
+
 - Routed experts: MXFP4 as released (the release's E2M1 values and power-of-two scales, packed bit-exact), each expert
   one blob of its up rows and its down rows (no gate).
 - Projections the release stores with power-of-two scales per 32 values (attention, shared experts, dense MLPs, the
@@ -51,7 +61,10 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   beside a shared expert.
 - **Head:** the final norm and an untied output head.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
-  layer of its own, the same head; it chains up to three drafts.
+  layer of its own, the same head; it chains up to three drafts. A pack can also carry a DFlash 2 block drafter as its
+  `dflash2` section: 5 layers of 3,072, block 16, reading the post-block mean of the model's three residual streams at
+  5 of the 40 mixer blocks, its context is those tapped rows with a 2,048-position sliding window. Its drafts go through
+  the verify window like the MTP's.
 - **Vision:** Pixtral: 30 layers of 2,048 wide on 14 x 14 patches with 2D rotary positions; each 2 x 2 block of patches
   merged to one row and projected to the model's width. A picture's rows stand in for its `[IMG]` tokens, one row of
   `[IMG_BREAK]` closing each line and `[IMG_END]` closing the picture. Pictures keep their aspect ratio, up to 1,540
@@ -173,11 +186,18 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
 ## Flags
 
 - `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
-- `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
-  and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
-  already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
-  the reply, including cycles and numbers that advance by a constant step. The model verifies every token and
-  keeps only the matching prefix. Sampling and grammars keep the ordinary window.
+- `--spec N`: the verify window (default 4 with the MTP drafter: the anchor and three drafts; 3 with `--drafter dflash2`:
+  the anchor and two drafts); below 2 the drafter is off and not loaded (for either drafter), and in `dflash2` mode the
+  MTP block is not loaded either. With `dflash2` the window holds at most 16 rows, the anchor and up to 15 drafts (a
+  larger `--spec` caps there). With the MTP drafter, one slot and three
+  drafts, greedy lookup can use a longer window when the KV pages are already mapped. On one card it can propose up to
+  31 tokens from a matching suffix or a repeating sequence in the reply, including cycles and numbers that advance by a
+  constant step. The model verifies every token and keeps only the matching prefix. Sampling and grammars keep the
+  ordinary window.
+- `--drafter mtp|dflash2`: the drafter to run (default `mtp`, the release's MTP block). `dflash2` runs a DFlash 2 block
+  drafter from the pack's `dflash2` section: one card only (no `--gpu-mode peer`, `split` or `tensor`), needs the
+  section, and is refused with `--draft-vocab`; `--drafter dmtp` is refused. The `dflash2` default window of 3 was
+  measured on one card with the experts off it; a larger window can pay with the experts on the card.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 
 ## Speed
