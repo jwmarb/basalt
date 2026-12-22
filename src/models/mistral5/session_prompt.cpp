@@ -52,7 +52,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             }
         }
         prompt_->start(stream_);
-        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
+        if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false, dflash2_tap_prompt_slice(rows, R, 0));
         bool stopped = false;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
             // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
@@ -68,7 +68,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
-                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
+                body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, dflash2_tap_prompt_slice(rows, R, s), bi);
             }
         }
         prompt_->hold(false);
@@ -84,7 +84,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             const int64_t p0 = at(s);
             const int32_t* tk = tokens ? tokens + (size_t) s * R : nullptr;
             if (S > 1) {
-                const StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
+                StreamRead read{m_.readout(), m_.output_norm(), w.hn, nullptr};
                 stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1, g_.rms_eps, n, E, stream_);
             }
             if (!m_.mtp()) continue;
@@ -97,6 +97,10 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             if (n > 1 && !mtp_history(w, p0, n - 1, next.data() + 1, w.hn, err)) return false;
             cudaMemcpyAsync(h_last_, w.hn + (size_t) (n - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
             mtp_next_ = p0 + n - 1;
+        }
+        if (m_.dflash2_active()) {   // the pass's last rows, the ones its chunks sliced into lane 1
+            const PromptCommit pc = dflash2_prompt_commit(pos0, rows, df_ctx_end_);
+            if (!df_commit_prompt(pc.tail, pc.take, pc.gap, err)) return false;
         }
         prompt_->use(0);
     } catch (const std::exception& e) {

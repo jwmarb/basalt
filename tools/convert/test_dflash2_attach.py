@@ -1,5 +1,8 @@
 """The DFlash 2 drafter's rounding for the section: which tensors take which type, the Q8_0 bytes and the NVFP4 planes."""
 import io
+import json
+import math
+import struct
 import sys
 import tempfile
 import unittest
@@ -12,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import checkpoint_experts as CE  # noqa: E402
 import checkpoint_qwen35 as Q35  # noqa: E402
 import dflash2_attach as D  # noqa: E402
+from model_file import ModelFile, ModelWriter, undo_append  # noqa: E402
 import model_sections as S  # noqa: E402
 
 
@@ -215,6 +219,177 @@ class Staged(unittest.TestCase):
                 raise RuntimeError
             self.assertFalse(Path(name).exists())
 
+
+# the real pack's mistral5.layer_pattern: 72 sublayers (M=32, *=8, E=28, -=4); its 40 M and * entries are the mixers
+# that the drafter's target_layer_ids index, not block_count's 72
+M5_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+
+
+def draft_config(targets, H=128, vocab=64, layers=5):
+    """A DFlash2DraftModel config at the synthetic pack's widths, shaped like the released drafter's."""
+    return {"hidden_size": H, "vocab_size": vocab, "num_hidden_layers": layers, "intermediate_size": H * 2,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 32, "sliding_window": 512,
+            "rms_norm_eps": 1e-5, "rope_theta": 10000.0, "partial_rotary_factor": 1.0, "is_causal": False,
+            "layer_types": ["sliding_attention"] * layers, "block_size": 16,
+            "architectures": ["DFlash2DraftModel"],
+            "dflash_config": {"block_size": 16, "target_layer_ids": targets, "num_target_layers": 40,
+                              "mask_token_id": vocab - 1, "attention_mode": "gqa", "conv_kernel_size": 2,
+                              "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 16,
+                              "output_multiplier": 1.0, "final_logit_softcapping": None, "projector_type": None,
+                              "attention_sink_bias": False, "attention_value_scale": None}}
+
+
+def draft_tensors(path, layers, H, targets):
+    """Every name wanted() reads as small zero BF16 tensors; fc.weight is [H, H * targets], as the record checks it."""
+    shapes = {"fc.weight": [H, H * targets], "hidden_norm.weight": [H], "norm.weight": [H],
+              "candidate_selector.hidden_projection.weight": [H // 2, H],
+              "candidate_selector.predecessor_codebook": [16, 32], "candidate_selector.successor_codebook": [16, 32]}
+    for i in range(layers):
+        p = f"layers.{i}."
+        shapes |= {p + "input_layernorm.weight": [H], p + "post_attention_layernorm.weight": [H],
+                   p + "self_attn.q_proj.weight": [H, H], p + "self_attn.k_proj.weight": [H, H],
+                   p + "self_attn.v_proj.weight": [H, H], p + "self_attn.o_proj.weight": [H, H],
+                   p + "self_attn.q_norm.weight": [32], p + "self_attn.k_norm.weight": [32],
+                   p + "mlp.gate_proj.weight": [H * 2, H], p + "mlp.up_proj.weight": [H * 2, H],
+                   p + "mlp.down_proj.weight": [H, H * 2], p + "attention_conv.base_kernel": [8],
+                   p + "attention_conv.kernel_projection.weight": [H // 2, H], p + "mlp_conv.base_kernel": [8],
+                   p + "mlp_conv.kernel_projection.weight": [H // 2, H]}
+    assert set(shapes) == D.wanted(layers)
+    head, data = {}, b""
+    for name, shape in shapes.items():
+        raw = bytes(2 * math.prod(shape))
+        head[name] = {"dtype": "BF16", "shape": shape, "data_offsets": [len(data), len(data) + len(raw)]}
+        data += raw
+    h = json.dumps(head).encode()
+    path.write_bytes(struct.pack("<Q", len(h)) + h + data)
+
+
+class Mistral5Attach(unittest.TestCase):
+    """--drafter --into: the guard names both architectures, the kv reads are per-arch, and the bound on
+    target_layer_ids is the pattern's 40 mixers, not mistral5.block_count's 72."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.t = Path(self.tmp.name)
+        self.pack = self.t / "p.basalt"
+        self.kv = {"general.architecture": "mistral5", "mistral5.embedding_length": 128,
+                   "mistral5.vocab_size": 64, "mistral5.layer_pattern": M5_PATTERN,
+                   "tokenizer.ggml.tokens": [f"<t{i}>" for i in range(64)]}
+        self.write_pack()
+        self.d = self.t / "drafter"
+        self.d.mkdir()
+        self.draft([4, 12, 20, 28, 36])
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def write_pack(self, kv=None):
+        w = ModelWriter(str(self.pack))
+        w.add_bytes("dense", b"d" * 100)
+        w.add_bytes("meta", json.dumps({"gguf_kv": self.kv if kv is None else kv, "sources": []}).encode())
+        w.close()
+
+    def draft(self, targets):
+        self.write_config(draft_config(targets))
+        draft_tensors(self.d / "model.safetensors", 5, 128, len(targets))
+
+    def write_config(self, cfg):
+        (self.d / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    def args(self, **kw):
+        d = dict(into=str(self.pack), drafter=str(self.d), undo_dir=str(self.t / "undo"))
+        d.update(kw)
+        return type("A", (), d)()
+
+    def test_the_drafter_joins_and_records_every_key_at_the_mixers_bound(self):
+        D.add_dflash2(self.args())
+        m = ModelFile(str(self.pack))
+        self.assertTrue(m.verify("dflash2") and m.verify("meta"))
+        self.assertEqual(m.read("dense"), b"d" * 100)   # no other section moves
+        rec = json.loads(m.read("meta"))["dflash2"]
+        self.assertEqual(set(rec), {"section", "format", "layers", "block", "mask_token_id", "target_layers",
+                                    "window", "causal", "heads", "kv_heads", "head_dim", "ff", "rope_theta", "eps",
+                                    "conv_group", "rank", "top_k", "tensors", "bytes"})
+        self.assertEqual(rec["target_layers"], [4, 12, 20, 28, 36])
+        self.assertEqual(set(rec["tensors"]), D.wanted(5))
+
+    def test_a_target_id_past_the_mixers_is_refused(self):
+        for bad in (40, 70):    # 70 would pass the wrong bound of block_count's 72
+            with self.subTest(target=bad):
+                self.draft([4, 12, bad])
+                with self.assertRaises(SystemExit) as e:
+                    D.add_dflash2(self.args())
+                self.assertIn("the target's 40 layers", str(e.exception))
+                self.assertFalse((self.t / "undo").exists())
+
+    def test_a_third_architecture_is_refused_naming_both_allowed(self):
+        self.write_pack({"general.architecture": "hy4flash", "hy4flash.block_count": 24})
+        with self.assertRaises(SystemExit) as e:
+            D.add_dflash2(self.args())
+        self.assertIn("qwen4exp", str(e.exception))
+        self.assertIn("mistral5", str(e.exception))
+        self.assertFalse((self.t / "undo").exists())
+
+    def test_a_qwen4exp_pack_still_takes_the_drafter(self):
+        self.write_pack({"general.architecture": "qwen4exp", "qwen4exp.embedding_length": 128,
+                         "qwen4exp.vocab_size": 64, "qwen4exp.block_count": 72})
+        D.add_dflash2(self.args())
+        rec = json.loads(ModelFile(str(self.pack)).read("meta"))["dflash2"]
+        self.assertEqual(rec["target_layers"], [4, 12, 20, 28, 36])
+
+    def test_vocab_without_a_token_list_takes_the_packs_own_key(self):
+        self.write_pack({k: v for k, v in self.kv.items() if k != "tokenizer.ggml.tokens"})
+        D.add_dflash2(self.args())
+        rec = json.loads(ModelFile(str(self.pack)).read("meta"))["dflash2"]
+        self.assertEqual(set(rec["tensors"]), D.wanted(5))
+
+    def test_a_mask_token_outside_the_vocabulary_is_refused(self):
+        before = self.pack.read_bytes()
+        for mask in (-1, 64, 999):
+            with self.subTest(mask=mask):
+                cfg = draft_config([4, 12, 20, 28, 36])
+                cfg["dflash_config"]["mask_token_id"] = mask
+                self.write_config(cfg)
+                with self.assertRaises(SystemExit) as e:
+                    D.add_dflash2(self.args())
+                self.assertIn("mask_token_id", str(e.exception))
+                self.assertIn("[0, 64)", str(e.exception))
+                self.assertFalse((self.t / "undo").exists())
+        self.assertEqual(self.pack.read_bytes(), before)
+
+    def test_an_incomplete_config_names_the_missing_key(self):
+        valid = draft_config([4, 12, 20, 28, 36])
+        cases = [
+            ("dflash_config", None), ("num_hidden_layers", None), ("hidden_size", None),
+            ("target_layer_ids", "dflash_config"), ("mask_token_id", "dflash_config"),
+            ("block_size", "both"), ("sliding_window", None), ("num_attention_heads", None),
+            ("num_key_value_heads", None), ("head_dim", None), ("intermediate_size", None),
+            ("conv_group_size", "dflash_config"), ("selector_rank", "dflash_config"),
+            ("selector_top_k", "dflash_config"),
+        ]
+        for key, where in cases:
+            with self.subTest(key=key):
+                cfg = json.loads(json.dumps(valid))
+                if where is None:
+                    del cfg[key]
+                elif where == "dflash_config":
+                    del cfg["dflash_config"][key]
+                else:
+                    del cfg[key]
+                    del cfg["dflash_config"][key]
+                self.write_config(cfg)
+                with self.assertRaises(SystemExit) as e:
+                    D.add_dflash2(self.args())
+                self.assertNotIsInstance(e.exception, KeyError)
+                self.assertIn(key, str(e.exception))
+                self.assertFalse((self.t / "undo").exists())
+
+    def test_undo_restores_the_pack_bit_for_bit(self):
+        before = self.pack.read_bytes()
+        D.add_dflash2(self.args())
+        self.assertNotEqual(self.pack.read_bytes(), before)
+        undo_append(str(self.pack), str(self.t / "undo"))
+        self.assertEqual(self.pack.read_bytes(), before)
+        self.assertNotIn("dflash2", ModelFile(str(self.pack)).names())
 
 if __name__ == "__main__":
     unittest.main()

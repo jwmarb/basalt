@@ -4,7 +4,9 @@
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/log.hpp"
 #include "basalt/program/options.hpp"
+#include "models/mistral5/drafter.hpp"
 #include "models/mistral5/meta.hpp"
 #include "models/mistral5/model.hpp"
 
@@ -75,16 +77,32 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
-    // --draft-vocab: the MTP head's tokens
+    // --draft-vocab: the MTP head's tokens; --drafter: the drafter the load uses against the pack's sections
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
-        if (row.id != model::Flag::draft_vocab) return false;
-        draft_vocab_file() = value.text;
-        return true;
+        if (row.id == model::Flag::draft_vocab) {
+            draft_vocab_file() = value.text != nullptr ? value.text : "";
+            return true;
+        }
+        if (row.id == model::Flag::drafter) {
+            drafter_choice() = value.text != nullptr ? value.text : "";
+            return true;
+        }
+        return false;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
-        // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
-        if (!o.spec_given) o.spec = 4;
+        Drafter mode = Drafter::Mtp;
+        std::string err;
+        if (!parse_drafter(drafter_choice(), mode, err)) {
+            basalt::log::error("basalt mistral5", "%s", err.c_str());
+            return 2;
+        }
+        if (const std::string e = check_drafter_flags(mode, !draft_vocab_file().empty(), o.gpu_mode); !e.empty()) {
+            basalt::log::error("basalt mistral5", "%s", e.c_str());
+            return 2;
+        }
+        // the MTP block drafts its depth of tokens after the anchor unless --spec caps it; the block drafter's default is 3
+        if (!o.spec_given) o.spec = default_spec(mode);
         return std::nullopt;
     }
     // </s> ends a reply, [INST] opens a user turn, runs of [IMG] hold a picture's rows.

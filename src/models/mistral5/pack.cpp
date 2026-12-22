@@ -112,6 +112,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     int n_moe = 0;
     if (!parse_pattern(g.pattern, g.blocks, n_moe, err)) return false;
     g.n_moe = n_moe;
+    // a pack with the block drafter: the dflash2 section (empty when the section is absent, a zero size meaning "to the
+    // end of the file"); its geometry is checked and its tensors placed by load_dflash2 during the plan
+    p.dflash2 = meta.get("dflash2") ? p.file.range("dflash2") : core::FileRange{};
     if (g.n_embd % 256 || g.n_vocab <= 0 || g.n_ff % 256 || streams != kStreams || gk != kGdpK || gv != kGdpV ||
         g.gdp.n < 1 || g.gdp.n > kGdpMaxN || g.head_dim != kSdsaHeadDim || g.n_head > kSdsaMaxHeads ||
         g.idx_dim != kIdxDim || g.idx_heads > kIdxMaxHeads || g.n_expert > 512 || g.n_used > 16 || g.n_latent % 256 ||

@@ -1,4 +1,4 @@
-// include/basalt/models/qwen4exp/decode/dflash2.hpp - the DFlash 2 block drafter on the GPU (the pack's `dflash2` section,
+// include/basalt/dflash2/dflash2.hpp - the DFlash 2 block drafter on the GPU (the pack's `dflash2` section,
 // meta.dflash2; tools/convert/dflash2_attach.py).
 //
 // Its context is the target: for a few target layers (the taps), the next layer's block input (the hyper-connection
@@ -31,9 +31,8 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_gemm.hpp"
-#include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
-#include "basalt/models/qwen4exp/decode/layout.hpp"
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/dflash2/dflash2_vocab_map.hpp"
+
 
 #include <algorithm>
 #include <cuda_runtime.h>
@@ -59,6 +58,30 @@ inline void bind_batch_drawn_row(kernels::SamplerParams& sp, int t, int j, int n
     }
 }
 
+/// What the drafter reads of the target's shape: the hidden width every projection is checked against, and the layer
+/// count a target layer index must fall inside.
+struct Dflash2TargetShape {
+    int64_t n_embd = 0;
+    int64_t n_layers = 0;
+};
+
+/// The target's output head and token embedding as the drafter reads them, filled in by the model that owns them
+/// when it binds: where the head's rows sit in the form its kernel reads, the kernel that scores quantized rows
+/// against them, and the one that gathers embedding rows.  A model's own head type stays its own.
+struct Dflash2TargetView {
+    const void* weights = nullptr;       ///< the head's rows for `logits` (null: the head has none)
+    const uint8_t* i8_planes = nullptr;  ///< a row-scaled int8 head as bit planes (null: not that form)
+    const float* i8_scales = nullptr;    ///< the int8 head's FP32 row scales, following its planes
+    int type = -1;                       ///< the rows' stored type for the scoring kernel; -1 for the int8 head
+    bool loaded = false;                 ///< the model's head holds its rows
+    bool planes = false;                 ///< the rows are Q8_0 held as bit planes
+    /// Scores `rows` quantized columns of `x_q8_1` against the head into `out` (n_in values a row, n_out rows).
+    void (*logits)(const Dflash2TargetView& head, const void* x_q8_1, float* out, int n_in, int n_out, int rows,
+                   void* stream) = nullptr;
+    /// Gathers the embedding rows of `tokens` into `out`.
+    void (*gather)(const int32_t* tokens, int64_t n_tok, float* out, void* stream) = nullptr;
+};
+
 struct Dflash2Config {
     int layers = 0, block = 0, mask_id = 0, window = 0, n_head = 0, n_kv = 0, head_dim = 0, ff = 0, conv_group = 0;
     int rank = 0, top_k = 0;
@@ -66,9 +89,64 @@ struct Dflash2Config {
     float theta = 0.0f, eps = 1e-6f;
     std::vector<int> targets;   ///< zero-based ids of the target layers it taps (each through the next layer's block input), in the fc's order
     /// meta.dflash2 of a pack, checked against the target's widths; false with `err` when it cannot run.
-    static bool from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, Dflash2Config& out,
+    static bool from_meta(const Json& meta, const Dflash2TargetShape& shape, uint64_t section_bytes, Dflash2Config& out,
                           std::string& err);
 };
+
+/// Whether a drafter's mask token lies in the target's vocabulary.
+inline constexpr bool dflash2_mask_in_vocab(int64_t mask_id, int64_t n_vocab) {
+    return mask_id >= 0 && mask_id < n_vocab;
+}
+
+/// Per-session ring floors: the lowest position a session's rings hold of its conversation. A restore or a prompt gap
+/// Per-session ring floors: the lowest position a session's rings hold of its conversation. A restore sets a floor
+/// to the restored position (it may lower an earlier one), a prompt gap raises it, a commit lowers it to its first row.
+/// Guarded: the serving thread and the prompt-read thread share it.
+class Dflash2Floors {
+public:
+    void assign(int sessions);
+    void forget_before(int sess, int64_t pos);
+    void skip_prompt_gap(int sess, int64_t tail);
+    void commit(int sess, int64_t pos);
+    int64_t attention_floor(int sess, int64_t pos) const;
+    bool window_clear(int sess, int64_t pos, int64_t window) const;
+    int64_t floor(int sess) const;
+
+private:
+    mutable std::mutex mu_;
+    std::vector<int64_t> from_;
+};
+
+inline void Dflash2Floors::assign(int sessions) {
+    std::lock_guard<std::mutex> g(mu_);
+    from_.assign((size_t) std::max(sessions, 0), 0);
+}
+inline void Dflash2Floors::forget_before(int sess, int64_t pos) {
+    std::lock_guard<std::mutex> g(mu_);
+    if (sess >= 0 && (size_t) sess < from_.size()) from_[(size_t) sess] = std::max<int64_t>(pos, 0);
+}
+inline void Dflash2Floors::skip_prompt_gap(int sess, int64_t tail) {
+    std::lock_guard<std::mutex> g(mu_);
+    if (sess >= 0 && (size_t) sess < from_.size()) from_[(size_t) sess] = std::max(from_[(size_t) sess], tail);
+}
+inline void Dflash2Floors::commit(int sess, int64_t pos) {
+    std::lock_guard<std::mutex> g(mu_);
+    if (sess >= 0 && (size_t) sess < from_.size()) from_[(size_t) sess] = std::min(from_[(size_t) sess], pos);
+}
+inline int64_t Dflash2Floors::attention_floor(int sess, int64_t pos) const {
+    std::lock_guard<std::mutex> g(mu_);
+    return sess >= 0 && (size_t) sess < from_.size() ? std::min(from_[(size_t) sess], pos) : pos;
+}
+inline bool Dflash2Floors::window_clear(int sess, int64_t pos, int64_t window) const {
+    std::lock_guard<std::mutex> g(mu_);
+    if (sess < 0 || (size_t) sess >= from_.size()) return true;
+    return !(from_[(size_t) sess] > 0 && pos - window < from_[(size_t) sess]);
+}
+inline int64_t Dflash2Floors::floor(int sess) const {
+    std::lock_guard<std::mutex> g(mu_);
+    return sess >= 0 && (size_t) sess < from_.size() ? from_[(size_t) sess] : 0;
+}
+
 
 class Dflash2Drafter {
 public:
@@ -80,13 +158,14 @@ public:
     /// The bytes `load` and `bind` place on the device for `sessions` sessions and windows of up to `window_rows` rows
     /// (weights, session 0's ring set, the lanes, the scratch of `sessions` batch slots, the head's top-k scratch for an
     /// int8 head of `head_bytes`); the other sessions' ring sets come on their first use (`rings_for`).
-    static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, int window_rows,
+    static uint64_t plan_bytes(const Dflash2Config& c, const Dflash2TargetShape& shape, int sessions, int window_rows,
                                uint64_t section_bytes, uint64_t head_bytes);
     /// Reads the section's weights to the current device and holds `sessions` sessions, session 0's ring set allocated
     /// (the others' on their first use, `rings_for`); `vocab`: the draft vocabulary (int32 ids), empty for none;
-    /// `window_rows`: the most rows a verify window writes to lane 0's taps.
-    bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
-              int window_rows, std::string& err, bool mapped_shared = false);
+    /// `window_rows`: the most rows a verify window writes to lane 0's taps; `batch_window_rows`: the rows a full
+    /// batch verify window takes (a batch draft sizes its block to a slot's share of it).
+    bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const Dflash2TargetShape& shape, int sessions,
+              int window_rows, int batch_window_rows, std::string& err, bool mapped_shared = false);
     /// One session's ring set, in bytes as it is allocated (one allocation).
     uint64_t ring_set_bytes() const { return ring_set_bytes(c_); }
     /// The same from the drafter's config alone (--gpu-plan counts it).
@@ -103,12 +182,12 @@ public:
     void forget_before(int sess, int64_t pos);
     /// Keep a copied slot's history contiguous when a prompt chunk only commits its tail.
     void skip_prompt_gap(int sess, int64_t tail);
-    /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
-    bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
-    /// The device bytes `bind` allocates after a `load` of this config, draft vocabulary and `sessions`, for a head of this
-    /// form and `n_vocab` rows: the int8 head's top-k scratch, or the logits and their log-prob scratch. From the pack and
-    /// the flags alone: the start sizes its expert cache beside it, and --gpu-plan counts it.
-    static uint64_t bind_bytes(const Dflash2Config& c, const FileRange& vocab, int64_t n_embd, int sessions, const NativeHead::Form& head,
+    /// The target's head and embedding, as the view the model that owns them builds it, and the vocabulary it scores.
+    bool bind(const Dflash2TargetView& target, int64_t n_vocab, std::string& err);
+    /// The device bytes `bind` allocates after a `load` of this config, draft vocabulary and `sessions`, for a head of
+    /// this kind (`head_i8`) and `n_vocab` rows: the int8 head's top-k scratch, or the logits and their log-prob scratch.
+    /// From the pack and the flags alone: the start sizes its expert cache beside it, and --gpu-plan counts it.
+    static uint64_t bind_bytes(const Dflash2Config& c, const FileRange& vocab, int64_t n_embd, int sessions, bool head_i8,
                                int64_t n_vocab);
     /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
     void note_prompt(const int32_t* ids, int64_t n);
@@ -234,8 +313,9 @@ private:
     float *hidden_norm_ = nullptr, *norm_ = nullptr;
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
-    std::vector<int64_t> from_;              // [session] the lowest position its rings hold of its conversation
-    const NativeHead* head_ = nullptr;
+    Dflash2Floors floors_;               // [session] the lowest position its rings hold of its conversation
+    Dflash2TargetView target_;   // the bound head and embedding (the model's view at bind)
+    bool target_bound_ = false;  // bind reached this far; the drafts refuse without it
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
     struct Lane {
         int rows = 0;      // tap rows: a commit's rows
@@ -266,15 +346,11 @@ private:
     float* pairs_ = nullptr;    // candidate_path's pair scores
     void* hq_ = nullptr;
     void* topk_scr_ = nullptr;   // the int8 head's top-k scratch (head_topk.hpp; a pack with the head_i8 section)
-    const uint8_t* i8_planes_ = nullptr;   // the int8 head as bit planes (NativeHead::i8p)
+    const uint8_t* i8_planes_ = nullptr;   // the int8 head as bit planes (the bound view's i8_planes)
     const float* i8_scales_ = nullptr;
     // the draft vocabulary: position p of the head's list is token map[p]: the base list, the context rows (a ring), -1 padding
     FileRange vocab_;
     Dflash2VocabMap vocab_map_;
-    std::mutex from_mu_;                ///< guards from_, the per-session ring floor: the serving thread (slot ops, decode
-                                        ///< windows) and the prompt-read thread both RMW it for the same session, and a
-                                        ///< stale value makes attn_qk_prepare's slot p % cap_ land outside what was
-                                        ///< projected (an OOB ring write)
     static constexpr int kOutBanks = 2;
     bool mapped_shared_ = false;
     void* solo_ids_host_ = nullptr;
@@ -299,6 +375,7 @@ private:
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
     int blk_ = 0;               // the block of the batch draft in flight (batch_block), its drafts blk_ - 1 a slot
+    int batch_window_rows_ = 0; // the rows a full batch window takes; a batch draft sizes its block to a slot's share
     uint64_t launch_gen_ = 0;
     int batch_count_ = 0;
     bool batch_synced_ = true, batch_failed_ = false, scratch_in_flight_ = false;

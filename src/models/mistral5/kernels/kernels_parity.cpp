@@ -805,6 +805,7 @@ int main(int argc, char** argv) {
     }
     try {
         test_residual(expect);
+        test_streams_mean(expect);
         expect(test_latent_combine(), "latent_combine: weighted rows, normalization and offset");
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
         test_gdp();

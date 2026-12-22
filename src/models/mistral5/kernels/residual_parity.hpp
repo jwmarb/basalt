@@ -208,4 +208,50 @@ inline void test_residual(void (*expect)(bool, const char*)) {
         cudaFree(p);
 }
 
+// The DFlash 2 post-block feature tap: bf16((s0 + s1 + s2) * (1/3)), at the real width and with an ld/col0 slot layout.
+inline void test_streams_mean(void (*expect)(bool, const char*)) {
+    const int R = 5, W = 3072, col0 = 32;
+    const int64_t ld = W + 64;
+    const auto st = seeded_uniform((size_t) R * kStreams * W, -2, 2, 101);
+    float* d_st = dev(st);
+    float* d_out = zeros<float>((size_t) R * ld);
+    streams_mean(d_st, R, W, d_out, ld, col0, nullptr);
+    ck("streams_mean");
+    const auto got = host(d_out, (size_t) R * ld);
+    std::vector<float> vals((size_t) R * W);
+    std::vector<float> exact((size_t) R * W);
+    std::vector<double> ref((size_t) R * W);
+    for (int r = 0; r < R; ++r)
+        for (int i = 0; i < W; ++i) {
+            const float* x = st.data() + (size_t) r * kStreams * W + i;
+            const float m = (x[0] + x[W] + x[2 * W]) * (1.f / 3.f);
+            const size_t at = (size_t) r * W + i;
+            vals[at] = got[(size_t) r * ld + col0 + i];
+            exact[at] = bf16_round(m);
+            ref[at] = ((double) x[0] + (double) x[W] + (double) x[2 * W]) / 3.0;
+        }
+    report_error("streams_mean", vals, ref);
+    expect(vals == exact, "streams_mean: bf16-rounded mean bits match the CPU reference");
+    expect(rel_err(vals, ref, 1e-6) < 5e-3, "streams_mean vs FP64 within bf16 rounding");
+    bool stride_ok = true;
+    for (int r = 0; r < R; ++r)
+        for (int i = 0; i < ld; ++i)
+            if ((i < col0 || i >= col0 + W) && got[(size_t) r * ld + i] != 0.f) stride_ok = false;
+    expect(stride_ok, "streams_mean: ld and col0 leave the rest of the row untouched");
+    bool row_ok = true;
+    for (int r = 0; r < R; ++r) {
+        float* d_one = zeros<float>((size_t) ld);
+        streams_mean(d_st + (size_t) r * kStreams * W, 1, W, d_one, ld, col0, nullptr);
+        const auto one = host(d_one, (size_t) ld);
+        row_ok = row_ok && std::equal(one.begin(), one.end(), got.begin() + (size_t) r * ld);
+        cudaFree(d_one);
+    }
+    expect(row_ok, "streams_mean: a row alone is bitwise the call");
+    const size_t bytes = (size_t) R * W * (kStreams + 1) * sizeof(float);
+    const double us = time_us([&] { streams_mean(d_st, R, W, d_out, ld, col0, nullptr); }, 200);
+    std::printf("bench streams_mean %d rows x %d: %.2f us %.1f GB/s\n", R, W, us, bytes / (us * 1e3));
+    cudaFree(d_st);
+    cudaFree(d_out);
+}
+
 }  // namespace basalt::models::mistral5::kernel_test

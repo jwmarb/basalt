@@ -4,8 +4,10 @@ The pack (`Mistral-5-Nano-Preview-MXFP4.basalt`) is built from Mistral's consoli
 ([mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), revision
 `9cd610c3f4de49ebdaed5ca745acee74757713d6`, Mistral 5 Ecosystem Open-Weight License): `consolidated-*.safetensors`,
 `params.json` and `tekken.json`. The MTP drafter's block is in the release. [checkpoint_mistral5.py](../../tools/convert/checkpoint_mistral5.py)
-is what `convert.py --checkpoint` runs on a directory that holds `params.json` and `tekken.json`; `--drafter` and `--head`
-do not apply.
+is what `convert.py --checkpoint` runs on a directory that holds `params.json` and `tekken.json`; `--head`
+does not apply, and `--drafter` does not apply to `--checkpoint` conversion for a Mistral 5 release: a DFlash 2 block
+drafter attaches to a built pack as its `dflash2` section instead (`--drafter DIR --into PACK.basalt`, below), and
+`--verify PACK.basalt --checkpoint DIR --drafter DIR` checks the attached section.
 
 The built pack is on Hugging Face:
 
@@ -55,6 +57,15 @@ The model has 72 blocks (32 DeltaProduct mixers, 8 sparse attention, 28 MoE and 
   - BF16 as stored: the token embedding, the routers, the latent projections, the decay and beta projections, the indexer's
     keys and head weights, and the vision tower, merger and adapter.
   - F32: norms, the short convolutions, decay terms, the residual streams' read, write and retain logits, router biases.
+- `dflash2` (optional): a DFlash 2 block drafter attached to a built pack with
+  `python3 tools/convert/convert.py --drafter DFLASH2_DIR --into PACK.basalt --undo-dir DIR` (`--roll-back` restores the
+  pack). Its `fc`, attention and MLP projections are NVFP4_PLANES where their dimensions fit (rows a multiple of 128, K
+  of 64; a layer's `q`, `k` and `v`, and its `gate` and `up`, only together), else Q8_0 where the columns are a
+  multiple of 32, else BF16; the convolutions' kernels, the candidate selector and the norms BF16 as stored, as
+  `tools/convert/dflash2_attach.py` rounds them. `meta.dflash2` records the drafter's geometry (target layers, block
+  width, sliding window) and each tensor's type, offset and bytes; the drafter's `model.safetensors` joins the sources.
+  `convert.py --verify PACK --checkpoint DIR --drafter DFLASH2_DIR` rounds every tensor again from that file and
+  compares it byte for byte.
 - `tokenizer/*`: the vocabulary, merges, token types and a tokenizer file, from `tekken.json` (the byte-level ranks as
   merges; the 1,000 control tokens first).
 - `meta`: the model's settings from `params.json` (`gguf_kv`), the tensor table, the sources (file names, sizes and a
@@ -72,5 +83,9 @@ python3 tools/convert/convert.py --verify Mistral-5-Nano-Preview-MXFP4.basalt --
 reads the pack back against the release it was built from and writes nothing: every section's SHA-256, the sources and the
 two JSON files against `meta`, the tensor table against the converter's plan of the release, every expert and every tensor
 repeated from the release (the roundings are deterministic) and compared byte for byte, the experts layout, and the
-tokenizer sections. It exits 0 when everything agrees. `tools/convert/test_checkpoint_mistral5.py` converts and verifies a
-small synthetic release and shows that a flipped byte in any section kind is refused.
+tokenizer sections. A pack with a `dflash2` section takes `--drafter DFLASH2_DIR` as well: the drafter's
+`model.safetensors` is checked against the pack's sources and every tensor of `dflash2` is rounded again from it and
+compared byte for byte; without `--drafter`, verify refuses a pack carrying the section. It exits 0 when everything
+agrees. `tools/convert/test_checkpoint_mistral5.py` converts and verifies a small synthetic release and shows that a
+flipped byte in any section kind is refused; `tools/convert/test_verify_mistral5.py` does the same for the drafter's
+section checks.

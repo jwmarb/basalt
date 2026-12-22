@@ -1,4 +1,4 @@
-// include/basalt/models/qwen4exp/decode/dflash2_checks.hpp - what the DFlash 2 loader accepts from a pack before it forms a
+// include/basalt/dflash2/dflash2_checks.hpp - what the DFlash 2 loader accepts from a pack before it forms a
 // pointer into the section or rounds a projection (host only).
 #pragma once
 

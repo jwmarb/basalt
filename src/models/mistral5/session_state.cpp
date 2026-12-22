@@ -133,6 +133,10 @@ void Session::kv_trim(int64_t positions) {
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
+    if (positions == 0 && m_.dflash2_active()) {
+        m_.dflash2().forget_before(df_sess_, 0);
+        df_ctx_end_ = 0;
+    }
 }
 
 void Session::kv_room_take() {
@@ -204,6 +208,14 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
     head_rows_ = 0;
     stale_ = false;
+    if (m_.dflash2_active()) {
+        m_.dflash2().forget_before(df_sess_, pos);
+        df_ctx_end_ = pos;
+        df_pending_ = 0;
+        df_batch_gen_ = 0;
+        df_batch_i_ = -1;
+        df_win_committed_ = false;
+    }
     return {};
 }
 
@@ -236,6 +248,14 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
             return core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
         }))
         return {model::Status::Error, "mistral5: writing the cells back failed"};
+    if (m_.dflash2_active()) {
+        m_.dflash2().forget_before(df_sess_, positions);
+        df_ctx_end_ = positions;
+        df_win_committed_ = false;
+        df_pending_ = 0;
+        df_batch_gen_ = 0;
+        df_batch_i_ = -1;
+    }
     return {};
 }
 

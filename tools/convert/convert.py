@@ -674,10 +674,12 @@ def main():
                     help="with --exl3: the n-gram table is BASE's even when DIR holds ngram_embedding.safetensors")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
     ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
-                    "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
-                    "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
-                    "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
-                         "that section in place of PACK's")
+                                "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
+                                "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp "
+                                "or mistral5 pack: a DFlash 2 block drafter as the dflash2 section (its projections rounded "
+                                "to NVFP4 planes where they fit, Q8_0 in groups, else BF16); with --verify a mistral5 pack: the "
+                                "section's source, checked against it; with "
+                                "--splice PACK and --out: that section in place of PACK's")
     ap.add_argument("--dmtp", metavar="DIR", help="with --into a qwen4exp pack: the DMTP block drafter (a DFlash2DraftModel over hyper-connections with the T1 conditioner: model.safetensors and config.json) stored whole as dmtp; the pack's model must be one a published draft exists for")
     ap.add_argument("--dflash2", metavar="DIR", help="with an inkling2 --checkpoint: a DFlash 2 block drafter "
                     "(DFlash2DraftModel safetensors and config.json) embedded as dflash2.* tensors in place of dspark.*")
@@ -782,15 +784,19 @@ def main():
         ap.error("--dense-q6k needs --nvfp4")
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
         glimmer = checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"
-        if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer):
-            ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter for a Muse Glimmer pack)")
+        mistral5 = (Path(a.checkpoint) / "params.json").is_file() and (Path(a.checkpoint) / "tekken.json").is_file()
+        if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer and not mistral5):
+            ap.error("--verify with --checkpoint takes nothing else but --workers (and --drafter for a Muse Glimmer "
+                     "or a mistral5 pack)")
         try:
             if glimmer:
                 import verify_museglimmer
                 ok = verify_museglimmer.verify(a.verify, a.checkpoint, a.drafter)
-            else:
+            elif mistral5:
                 import verify_mistral5
-                ok = verify_mistral5.verify(a.verify, a.checkpoint, a.workers)
+                ok = verify_mistral5.verify(a.verify, a.checkpoint, a.drafter, a.workers)
+            else:
+                ap.error("--verify --checkpoint takes a Muse Glimmer or a mistral5 release directory")
         except S.ConvertError as e:
             die(str(e))
         sys.exit(0 if ok else 1)

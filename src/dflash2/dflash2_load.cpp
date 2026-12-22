@@ -1,5 +1,5 @@
-// src/models/qwen4exp/decode/dflash2_load.cpp - the DFlash2 drafter's config, byte plan, selector codebooks and load.
-#include "basalt/models/qwen4exp/decode/dflash2.hpp"
+// src/dflash2/dflash2_load.cpp - the DFlash2 drafter's config, byte plan, selector codebooks and load.
+#include "basalt/dflash2/dflash2.hpp"
 
 #include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -10,14 +10,12 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
-#include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/head_topk.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/log.hpp"
-#include "basalt/models/qwen4exp/decode/dflash2_checks.hpp"
-#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/dflash2/dflash2_checks.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -60,7 +58,7 @@ int num(const Json& m, const char* k, bool& ok) {
 
 }  // namespace
 
-bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, Dflash2Config& c,
+bool Dflash2Config::from_meta(const Json& meta, const Dflash2TargetShape& shape, uint64_t section_bytes, Dflash2Config& c,
                               std::string& err) {
     const Json* d = meta.get("dflash2");
     if (d == nullptr || !d->is_object()) { err = "dflash2: the pack has no meta.dflash2"; return false; }
@@ -84,27 +82,31 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
         err = "dflash2: meta.dflash2 lacks a setting";
         return false;
     }
+    if (c.mask_id < 0) {
+        err = "dflash2: mask_token_id must not be negative";
+        return false;
+    }
     c.theta = (float) th->num();
     c.eps = (float) eps->num();
     c.causal = causal->b;
     c.targets.clear();
     if (t->count != t->items.size()) { err = "dflash2: more target layers than the engine reads"; return false; }
     for (const Json& x : t->items) {
-        if (!dflash2_target_ok(x, g.n_layers)) { err = "dflash2: a target layer outside the model"; return false; }
+        if (!dflash2_target_ok(x, shape.n_layers)) { err = "dflash2: a target layer outside the model"; return false; }
         c.targets.push_back((int) x.u);
     }
     if (c.block < 2 || c.block > 16 || c.layers < 1 || c.head_dim != 128 || c.n_kv < 1 || c.n_head % c.n_kv != 0 ||
-        c.conv_group < 1 || g.n_embd % c.conv_group != 0 || c.top_k < 1 || c.top_k > kernels::kLogprobMaxTop ||
+        c.conv_group < 1 || shape.n_embd % c.conv_group != 0 || c.top_k < 1 || c.top_k > kernels::kLogprobMaxTop ||
         c.rank < 1 || c.window < 1 || c.targets.empty()) {
         err = "dflash2: a drafter shape the engine does not run";
         return false;
     }
-    if (!dflash2_shapes_bounded(g.n_embd, c.n_head, c.n_kv, c.head_dim, c.ff, c.conv_group, (int64_t) c.targets.size(),
+    if (!dflash2_shapes_bounded(shape.n_embd, c.n_head, c.n_kv, c.head_dim, c.ff, c.conv_group, (int64_t) c.targets.size(),
                                 c.rank, c.window)) {
         err = "dflash2: a drafter shape past the engine's limits";
         return false;
     }
-    if (!dflash2_shapes_fit(g.n_embd, c.layers, c.n_head, c.n_kv, c.head_dim, c.ff, c.conv_group, (int64_t) c.targets.size(),
+    if (!dflash2_shapes_fit(shape.n_embd, c.layers, c.n_head, c.n_kv, c.head_dim, c.ff, c.conv_group, (int64_t) c.targets.size(),
                             section_bytes)) {
         err = "dflash2: the drafter's shapes do not fit its section";
         return false;
@@ -112,21 +114,21 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     return true;
 }
 
-uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, int window_rows,
+uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const Dflash2TargetShape& shape, int sessions, int window_rows,
                                     uint64_t section_bytes, uint64_t head_bytes) {
     const uint64_t cap = (uint64_t) c.window + 64;
     const uint64_t rings = (uint64_t) c.layers * 2 * cap * c.n_kv * c.head_dim * 2;   // session 0's; the others' come on use
     // the draft scratch for a block per batch slot
     const int64_t rows = (int64_t) c.block * std::min(std::max(sessions, 1), kBatchSlots);
-    const uint64_t taps = lane_bytes(c, g.n_embd, lane_size(c, g.n_embd, std::max(window_rows, 1), rows)) +
-                          lane_bytes(c, g.n_embd, lane_size(c, g.n_embd, kTapRows, 0));
-    const int64_t N = g.n_embd, AQ = (int64_t) c.n_head * c.head_dim, groups = N / c.conv_group;
+    const uint64_t taps = lane_bytes(c, shape.n_embd, lane_size(c, shape.n_embd, std::max(window_rows, 1), rows)) +
+                          lane_bytes(c, shape.n_embd, lane_size(c, shape.n_embd, kTapRows, 0));
+    const int64_t N = shape.n_embd, AQ = (int64_t) c.n_head * c.head_dim, groups = N / c.conv_group;
     const uint64_t per_row = (uint64_t) (4 * N + 4 * groups + 3 * AQ + 3 * (int64_t) c.ff + c.rank + kernels::kLogprobStride) * 4 + 2 * N;
     // the solo draft's mask-token rows and candidate_path's pair scores
     const uint64_t solo = (uint64_t) (c.block - 1) * N * 4 + kernels::candidate_path_pair_floats(c.block - 1, c.top_k) * 4;
     const uint64_t att = kernels::gqa_decode_scratch_floats(cap + c.block, (int) rows, c.n_head, c.head_dim) * 4;
     // the head's top-k scratch (rows of an int8 head of these bytes, at most)
-    const uint64_t topk = kernels::head_topk::scratch_bytes((int64_t) (head_bytes / (uint64_t) g.n_embd), (int) rows);
+    const uint64_t topk = kernels::head_topk::scratch_bytes((int64_t) (head_bytes / (uint64_t) shape.n_embd), (int) rows);
     return section_bytes + rings + taps + topk + solo + (uint64_t) rows * per_row + att + (64ull << 20);
 }
 
@@ -181,14 +183,15 @@ bool Dflash2Drafter::shortlist_selector(const uint16_t* pred, const uint16_t* su
     return true;
 }
 
-bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
-                          int window_rows, std::string& err, bool mapped_shared) {
+bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, const Json& meta, const Dflash2TargetShape& shape,
+                          int sessions, int window_rows, int batch_window_rows, std::string& err, bool mapped_shared) {
     mapped_shared_ = mapped_shared;
-    if (!Dflash2Config::from_meta(meta, g, section.bytes, c_, err)) return false;
+    if (!Dflash2Config::from_meta(meta, shape, section.bytes, c_, err)) return false;
     vocab_ = vocab;
     const Json* tens = meta.get("dflash2")->get("tensors");
     if (tens == nullptr || !tens->is_object()) { err = "dflash2: meta.dflash2 has no tensor table"; return false; }
-    n_embd_ = g.n_embd;
+    n_embd_ = shape.n_embd;
+    batch_window_rows_ = batch_window_rows;
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
     const int NT = (int) c_.targets.size();
     std::vector<uint8_t> host((size_t) section.bytes);
@@ -289,6 +292,14 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
         uint64_t off = 0;
         std::string type;
         if (!err.empty() || !find_as(name, rows * K, off, type)) return m;
+        if (type == "Q8_0" && K % 32 != 0) {
+            err = "dflash2: Q8_0 tensor " + name + " has a width that is not a multiple of 32";
+            return m;
+        }
+        if (type == "NVFP4_PLANES" && !kernels::nvfp4p::fits(rows, K)) {
+            err = "dflash2: NVFP4 tensor " + name + " has a shape the engine does not run (rows a multiple of 128, width a multiple of 64)";
+            return m;
+        }
         const uint64_t bytes = type == "BF16" ? (uint64_t) (rows * K) * 2
                                : type == "Q8_0" ? (uint64_t) (rows * K) / 32 * 34 : (uint64_t) (rows * K) / 64 * 36;
         uint8_t* w = at(name, off, bytes);
@@ -364,7 +375,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     host.shrink_to_fit();
     cap_ = ring_cells(c_);
     rings_.assign((size_t) std::max(sessions, 1), std::vector<Ring>((size_t) c_.layers));
-    from_.assign(rings_.size(), 0);
+    floors_.assign((int) rings_.size());
     if (!rings_for(0, err)) return false;
     const int B = c_.block;
     // the draft scratch: a block per batch slot (draft takes the first block's rows)

@@ -43,6 +43,9 @@ struct StreamRead {
     void* out_mx = nullptr;   ///< prompt read into MXFP8 planes in place of out and out_q
     uint16_t* out_bf16 = nullptr;   ///< with out_mx on the last read, also round the same float to BF16 for GDP
 };
+/// out[r][col0 + i] = float(bf16((s0 + s1 + s2) * (1/3))) over the three streams of row r: streams [rows][kStreams][width],
+/// out [rows][ld] floats. The DFlash 2 drafter's post-block feature tap.
+void streams_mean(const float* streams, int rows, int width, float* out, int64_t ld, int col0, void* stream);
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
 /// of the streams as written. Rows of up to 4,096 values, a multiple of 32.

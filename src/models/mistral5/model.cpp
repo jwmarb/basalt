@@ -6,6 +6,7 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
+#include "models/mistral5/drafter.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -35,6 +36,8 @@
 #include <iterator>
 
 namespace basalt::models::mistral5 {
+static_assert(kMaxDflash2Drafts == kRows - 1, "a dflash2 draft window fits one decode window's rows");
+
 namespace {
 
 constexpr uint64_t kGiB = 1ull << 30;
@@ -58,26 +61,29 @@ constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f,
                                          0.941f, 0.735f, 0.794f, 0.794f, 0.824f, 0.824f, 0.971f, 1.059f, 1.9f};
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
-constexpr int kTypeMxfp8 = 46;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
 }  // namespace
 
-Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req) {
+Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int df_drafts, int df_targets, int64_t context,
+                  const model::LoadRequest& req, uint64_t df_rings) {
     Sizing z;
     z.slots = std::max(1, req.sessions);
-    z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
-    if (z.slots == 1 && drafts == kMaxDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
+    const bool df = df_targets > 0;                            // --drafter dflash2: its own drafts size the windows
+    const int window_drafts = df ? df_drafts : drafts;
+    z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, window_drafts + 1, kBatchCap)) : 0;
+    if (z.slots == 1 && !df && drafts == kMaxDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
     z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
     // Admission and the pool still count the whole context. A single card's automatic copies can use
     // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
     if (context > kDefaultContext && z.slots == 1 && req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 &&
         !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
         z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kDefaultContext);
-    const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
+    const uint64_t state = slot_bytes(g, mtp, z.verify_rows, df_targets);
     z.pool = z.cells + (uint64_t) z.slots * state;
-    z.need = z.cells + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
+    z.need = z.cells + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) +
+             batch_bytes(g, z.batch_rows, z.verify_rows, context) + df_rings + kModuleRoom;
     return z;
 }
 
@@ -128,6 +134,10 @@ std::string& draft_vocab_file() {
     return path;
 }
 
+std::string& drafter_choice() {
+    static std::string word;
+    return word;
+}
 // The MTP head's tokens: --draft-vocab, else the shipped list (one for another vocabulary is skipped); `none` or no list
 // leaves the whole head. The list's leading multiple of 16 tokens (the most used first) get their rows on the card, gathered
 // from the head at attach.
@@ -327,15 +337,21 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "mistral5: " + err};
     flags_ = req;
-    // the MTP block's experts are the pack's last layer: without the drafter nothing reads them, so the tier leaves them out
-    // (idea from #3131 by Amekn)
-    if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
     cudaGetDevice(&device_);
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     const Geometry& g = pack_.geo;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer)
         return fail("a second card runs in --gpu-mode peer only");
+    // the drafter --drafter picks against what the pack holds: dflash2 needs its section, mtp needs the MTP block
+    if (const std::string e = check_drafter_pack(drafter_choice(), g.mtp_layers, !pack_.dflash2.empty(), path); !e.empty())
+        return fail(e);
+    Drafter mode = Drafter::Mtp;
+    if (!parse_drafter(drafter_choice(), mode, err)) return fail(err);
+    dflash2_active_ = dflash2_runs(mode, req.spec);
+    // the MTP block's experts are the pack's last layer: without the MTP block nothing reads them, so the tier leaves them out
+    // (idea from #3131 by Amekn); a dflash2 drafter replaces the MTP block too
+    if (!mtp_runs(g.mtp_layers, req.spec, dflash2_active_)) pack_.experts.resize((size_t) g.n_moe);
     desc_.arch = "mistral5";
     desc_.n_layers = (int64_t) g.blocks.size();
     desc_.n_embd = g.n_embd;
@@ -409,7 +425,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         }
     }
     // the MTP block: drafts with --spec 2 or more
-    if (g.mtp_layers > 0 && req.spec >= 2) {
+    if (mtp_runs(g.mtp_layers, req.spec, dflash2_active_)) {
         MtpWeights& m = mtp_w_;
         const std::string b = "mtp.";
         auto S = [&](const std::string& n, uint64_t f) { return small(b + n, f, reads, file, err); };
@@ -428,6 +444,23 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             return fail("the draft head's 2-bit copy: " + std::to_string(basalt::kernels::mx_screen_bytes((int) E, dv) >> 20) + " MiB");
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
+    }
+    // the block drafter (the pack's dflash2 section), loaded only when --drafter dflash2 and --spec 2 or more
+    core::Dflash2Config df_cfg;
+    uint64_t df_rings = 0;
+    if (dflash2_active_) {
+        int n_mixers = 0;
+        for (const Block& b : g.blocks)
+            if (b.kind == Kind::Gdp || b.kind == Kind::Sdsa) ++n_mixers;
+        if (!core::Dflash2Config::from_meta(pack_.file.meta(), {g.n_embd, n_mixers}, pack_.dflash2.bytes, df_cfg, err))
+            return fail(err);
+        dflash2_drafts_ = dflash2_drafts_for_spec(req.spec, df_cfg.block - 1);
+        const int df_slots = std::max(1, req.sessions);
+        const int df_batch_rows =
+            df_slots > 1 ? std::max(kRows, model::batch_window_rows(df_slots, dflash2_drafts_ + 1, kBatchCap)) : 0;
+        const int df_window_rows = df_batch_rows > 0 ? df_batch_rows : kRows;
+        df_rings = (uint64_t) (df_slots - 1) * core::Dflash2Drafter::ring_set_bytes(df_cfg);
+        if (!load_dflash2(df_window_rows, df_batch_rows, err)) return fail(err);
     }
     for (const ExpertLayer& el : pack_.experts)
         if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
@@ -456,7 +489,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
     // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
     // then every slot's state is left free at the start.
-    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req);
+    const int df_targets = dflash2_active_ ? (int) df_cfg.targets.size() : 0;
+    const Sizing sz = size_start(g, kv_, mtp_, drafts_, dflash2_drafts_, df_targets, want, req, df_rings);
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
     verify_rows_ = sz.verify_rows;
@@ -465,7 +499,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) cells / 1048576.0,
-                      (double) slot_bytes(g, mtp_, verify_rows_) / 1048576.0, (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
+                      (double) slot_bytes(g, mtp_, verify_rows_, df_targets) / 1048576.0, (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
@@ -639,7 +673,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {
-        auto s = make_session(*this, err);
+        auto s = make_session(*this, i, err);
         if (!s) return {model::Status::Error, "mistral5: " + err};
         sessions.push_back(std::move(s));
     }

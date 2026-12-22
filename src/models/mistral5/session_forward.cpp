@@ -56,7 +56,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         if (embeds) {
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
-            body(w_, rows, head, keys, true);
+            body(w_, rows, head, keys, true, dflash2_tap_window_slice(rows));
         } else {
             const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
             auto it = graphs_.find(key);
@@ -64,13 +64,13 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                body(w_, rows, head, keys, true);
+                body(w_, rows, head, keys, true, dflash2_tap_window_slice(rows));
             } else {
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true);
+                    body(w_, rows, head, keys, true, dflash2_tap_window_slice(rows));
                     using Priority = core::CapturedGraph::Priority;
                     ok = gr.end(stream_, err, ex->peer() ? Priority::Launch : Priority::Captured) && gr.launch(stream_, err);
                 }
@@ -82,7 +82,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                     graphs_.clear();
                     nocapture_.insert(key);
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
-                    body(w_, rows, head, keys, true);
+                    body(w_, rows, head, keys, true, dflash2_tap_window_slice(rows));
                     ok = true;
                 }
             }
@@ -98,6 +98,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     win_row0_ = 0;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
+    df_win_committed_ = false;
     return ok && check(err) && !ex->failed(err);
 }
 
@@ -382,27 +383,33 @@ void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool
 // state into the session's tap for a window or w.hn for a prompt, the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
+void Session::body(Work& w, int rows, int head, int64_t keys, bool window, TapSlice tap, int only_block) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
     void* xq = w.prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
     const bool fork = !w.prompt_rows(rows);
+    const bool df_on = df_taps_ != nullptr;
     struct Write {
         const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
     } pend;
+    int pend_block = -1;   // the block whose final write `pend` holds, for the DFlash 2 post-block tap
     const auto step = [&](StreamRead a, StreamRead b, int n) {
         const StreamRead rd[2] = {a, b};
         stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
         pend = {};
+        if (pend_block >= 0 && df_on) df_capture_block(w.streams, pend_block, rows, window, tap);
+        pend_block = -1;
     };
     // Both dense and shared MLPs consume the read in its product's activation format.
     const auto ffn = [&](const BlockWeights& b, const Mx8& up, const Mx8& down) {
         if (xq) {
-            step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
+            StreamRead rd{b.ffn.read, b.ffn_norm, w.xf, xq};
+            step(rd, {}, 1);
             window_mlp(w, up, down, rows, true);
         } else {
-            step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()}, {}, 1);
+            StreamRead rd{b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()};
+            step(rd, {}, 1);
             prompt_->mlp(up, down, rows, w.upd, stream_);
         }
     };
@@ -414,6 +421,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.b.kind == Kind::Mlp) {
             ffn(b, b.up, b.down);
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
+            pend_block = (int) bi;
             continue;
         }
         // After sparse attention the card's experts can finish before the shared MLP. Collect
@@ -437,7 +445,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             attn.out_mx = attn.out_bf16 + (size_t) rows * E;
         }
         if (b.moe.layer >= 0) {
-            step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
+            StreamRead moe_rd{b.moe.read, b.moe.norm, w.xr, nullptr};
+            step(moe_rd, attn, 2);
             if (fork) {   // the card's own experts beside the mixer
                 // The router, the latent projection and what leaves the card go first, on this stream: the mixer's first
                 // product fills every SM for a while, and a kernel forked behind it waits for that. The route ends with
@@ -464,7 +473,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
-        if (b.moe.layer < 0) continue;
+        pend_block = -1;
+        if (b.moe.layer < 0) {
+            pend_block = (int) bi;
+            continue;
+        }
         ffn(b, b.moe.sh_up, b.moe.sh_down);
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
@@ -472,13 +485,15 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             else finish();
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
+        pend_block = (int) bi;
     }
     if (only_block >= 0) {
         step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch
         return;
     }
     float* hn = window && segs_.empty() ? tap_ : w.hn;
-    step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1);
+    StreamRead out_rd{m_.readout(), m_.output_norm(), hn, nullptr};
+    step(out_rd, {}, 1);
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         for (const Seg& sg : segs_)
             cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);

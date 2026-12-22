@@ -1,7 +1,7 @@
 // tests/models/qwen4exp/draft_list_test.cpp - a draft vocabulary given on its own (--draft-vocab): the lists the check
 // accepts and refuses (order, repeats, range, size, the room the context rows need), and the bytes read once at start,
 // which every reader then sees whatever the file holds later - host only.
-#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
+#include "basalt/dflash2/dflash2_vocab.hpp"
 
 #include <cstdio>
 #include <cstring>

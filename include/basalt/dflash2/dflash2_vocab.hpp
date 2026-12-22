@@ -1,4 +1,4 @@
-// include/basalt/models/qwen4exp/decode/dflash2_vocab.hpp - the DFlash 2 head's draft vocabulary (host only): which rows
+// include/basalt/dflash2/dflash2_vocab.hpp - the DFlash 2 head's draft vocabulary (host only): which rows
 // the head scores, the pack's list as bind accepts it, the context rows a conversation adds to it, and a list given
 // on its own (--draft-vocab) read and checked once for every drafter.
 #pragma once

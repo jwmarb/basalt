@@ -74,8 +74,8 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
     }
 }
 
-model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
-                                   int count) {
+model::Result Session::mtp_draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
+                                      int count) {
     if (count <= 1 || !m_.mtp() || m_.batch_rows() < count) return model::ModelSession::draft_batch(peers, anchors, pos, n, count);
     BatchScratch& b = m_.batch();
     const int S = m_.batch_rows();
@@ -85,7 +85,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     for (int i = 0; i < count; ++i) {
         Session* s = static_cast<Session*>(peers[i]);
         int k = n[i];
-        if (model::Result r = s->draft_ready(pos[i], k); !r.ok()) return r;
+        if (model::Result r = s->mtp_draft_ready(pos[i], k); !r.ok()) return r;
         if (k == 0) continue;
         m_.draft_ctx(nullptr, 0, anchors[i], stream_);
         s->ds_.pending = k;
@@ -184,7 +184,7 @@ void Session::draft_chain(int n, int64_t keys) {
     }
 }
 
-model::Result Session::draft_ready(int64_t pos, int& n) {
+model::Result Session::mtp_draft_ready(int64_t pos, int& n) {
     ds_.pending = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     n = std::min({n, m_.drafts(), kMaxDrafts});
@@ -198,8 +198,8 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
     return {};                                                        // the row before the anchor
 }
 
-model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
-    if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
+model::Result Session::mtp_draft_begin(int32_t anchor, int64_t pos, int n) {
+    if (model::Result r = mtp_draft_ready(pos, n); !r.ok() || n == 0) return r;
     std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
     ds_.io_h[kMaxDrafts] = anchor;
@@ -232,7 +232,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     return {};
 }
 
-model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
+model::Result Session::mtp_draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     if (ds_.pending == 0) return {};
