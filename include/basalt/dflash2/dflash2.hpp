@@ -157,15 +157,17 @@ public:
 
     /// The bytes `load` and `bind` place on the device for `sessions` sessions and windows of up to `window_rows` rows
     /// (weights, session 0's ring set, the lanes, the scratch of `sessions` batch slots, the head's top-k scratch for an
-    /// int8 head of `head_bytes`); the other sessions' ring sets come on their first use (`rings_for`).
+    /// int8 head of `head_bytes`); the other sessions' ring sets come on their first use (`rings_for`). `own_taps` false
+    /// leaves out both lanes' tap buffers (a model that always passes its own taps as `taps_override`).
     static uint64_t plan_bytes(const Dflash2Config& c, const Dflash2TargetShape& shape, int sessions, int window_rows,
-                               uint64_t section_bytes, uint64_t head_bytes);
+                               uint64_t section_bytes, uint64_t head_bytes, bool own_taps = true);
     /// Reads the section's weights to the current device and holds `sessions` sessions, session 0's ring set allocated
     /// (the others' on their first use, `rings_for`); `vocab`: the draft vocabulary (int32 ids), empty for none;
     /// `window_rows`: the most rows a verify window writes to lane 0's taps; `batch_window_rows`: the rows a full
-    /// batch verify window takes (a batch draft sizes its block to a slot's share of it).
+    /// batch verify window takes (a batch draft sizes its block to a slot's share of it). `own_taps` false allocates no
+    /// lane tap buffers (neither lane's device taps nor lane 1's mapped host taps) and keeps only the lanes' scratch.
     bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const Dflash2TargetShape& shape, int sessions,
-              int window_rows, int batch_window_rows, std::string& err, bool mapped_shared = false);
+              int window_rows, int batch_window_rows, std::string& err, bool mapped_shared = false, bool own_taps = true);
     /// One session's ring set, in bytes as it is allocated (one allocation).
     uint64_t ring_set_bytes() const { return ring_set_bytes(c_); }
     /// The same from the drafter's config alone (--gpu-plan counts it).

@@ -175,7 +175,9 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
             int n_mixers = 0;
             for (const Block& b : g.blocks)
                 if (b.kind == Kind::Gdp || b.kind == Kind::Sdsa) ++n_mixers;
-            df_shape = {g.n_embd, n_mixers};
+            // + 1 because dflash2_target_ok checks x < n_layers - 1 and the target ids index the mixers: the last
+            // mixer is a valid target.
+            df_shape = {g.n_embd, n_mixers + 1};
             if (!core::Dflash2Config::from_meta(pack.file.meta(), df_shape, pack.dflash2.bytes, df_cfg, derr)) {
                 p.reason = "mistral5: " + derr;
                 return;
@@ -215,7 +217,7 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
         df_slots > 1 ? std::max(kRows, model::batch_window_rows(df_slots, df_drafts + 1, kBatchCap)) : 0;
     const int df_window_rows = df_batch_rows > 0 ? df_batch_rows : kRows;
     const uint64_t df_plan =
-        df_active ? core::Dflash2Drafter::plan_bytes(df_cfg, df_shape, df_slots, df_window_rows, pack.dflash2.bytes, 0) +
+        df_active ? core::Dflash2Drafter::plan_bytes(df_cfg, df_shape, df_slots, df_window_rows, pack.dflash2.bytes, 0, false) +
                         core::Dflash2Drafter::bind_bytes(df_cfg, core::FileRange{}, g.n_embd, df_slots, false, g.n_vocab)
                   : 0;
     const uint64_t df_rings =
@@ -287,7 +289,7 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
         const uint64_t mtp_cell = with_mtp ? cell_bytes_for_card(g, kv, true, 0, 0) : 0;
         for (int c = 0; c < (int) cards.size(); ++c) {
             const bool card0 = c == 0;
-            uint64_t fixed_kv = (uint64_t) state_slots * session_fixed_bytes(g, with_mtp, card0, verify_rows);
+            uint64_t fixed_kv = (uint64_t) state_slots * (session_fixed_bytes(g, with_mtp, card0, verify_rows) + kSlotWindowGraphBytes);
             if (card0 && with_mtp) fixed_kv += mtp_cell * (uint64_t) want;
             sk.fixed.push_back(fixed_kv);
             sk.fixed_full.push_back(fixed_kv);

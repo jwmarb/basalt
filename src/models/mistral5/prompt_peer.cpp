@@ -342,7 +342,20 @@ void PromptPeer::throw_error(const std::string& why) {
 }
 
 bool PromptPeer::open(int chunk_rows, std::string& err) {
-    if (failed(err)) return false;
+    // A new read clears a prior failure and retries: free_all below drains and rebuilds, and a persistent device error
+    // calls fail() again and fails the read loudly.
+    bool retry = false;
+    std::string why;
+    {
+        const std::lock_guard<std::mutex> lk(err_mu_);
+        if (failed_) {
+            retry = true;
+            why = error_;
+            failed_ = false;
+            error_.clear();
+        }
+    }
+    if (retry) basalt::log::warn("basalt mistral5", "prompt peer: retrying after: %s", why.c_str());
     if (cards_.empty()) return true;
     std::vector<uint64_t> budgets(cards_.size(), 0);
     for (size_t c = 0; c < cards_.size(); ++c) {
@@ -543,6 +556,17 @@ void PromptPeer::shutdown() {
         if (!up) continue;
         Card& c = *up;
         const core::OnDevice od(c.device);
+        // free_all leaves the scratch of a card whose drain errored: sync its stream first and free only when the sync
+        // succeeds (a failed sync says the GPU may still touch the block, so leave it mapped).
+        if (c.stream) {
+            if (cudaStreamSynchronize(c.stream) == cudaSuccess) {
+                free_scratch(c);
+            } else {
+                (void) cudaGetLastError();
+            }
+        } else if (c.scratch.block) {
+            free_scratch(c);
+        }
         if (c.out_ev) cudaEventDestroy(c.out_ev);
         c.out_ev = nullptr;
         if (c.stream) {

@@ -670,7 +670,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         int n_mixers = 0;
         for (const Block& b : g.blocks)
             if (b.kind == Kind::Gdp || b.kind == Kind::Sdsa) ++n_mixers;
-        if (!core::Dflash2Config::from_meta(pack_.file.meta(), {g.n_embd, n_mixers}, pack_.dflash2.bytes, df_cfg, err))
+        // + 1 because dflash2_target_ok checks x < n_layers - 1 and the target ids index the mixers: the last mixer
+        // is a valid target.
+        if (!core::Dflash2Config::from_meta(pack_.file.meta(), {g.n_embd, n_mixers + 1}, pack_.dflash2.bytes, df_cfg, err))
             return fail(err);
         dflash2_drafts_ = dflash2_drafts_for_spec(req.spec, df_cfg.block - 1);
         const int df_slots = std::max(1, req.sessions);
@@ -863,7 +865,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         // against two).
         if (t->main_card_homes() > 0) {
             int max_off = 0;
-            const int layers = tier_layers(c);
+            const int layers = tier_block_layers(c);
             for (int l = 0; l < layers; ++l) {
                 int off = 0;
                 for (int e = 0; e < pack_.geo.n_expert; ++e)

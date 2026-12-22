@@ -18,6 +18,8 @@ namespace basalt::models::mistral5 {
 constexpr uint64_t kSplitMargin = 512ull << 20;
 /// The card's kernel modules and first launches beside the plan's other bytes.
 constexpr uint64_t kSplitModuleRoom = 256ull << 20;
+/// One state slot's window graphs room on a card (slot_bytes_for_card adds it to the slot's fixed state).
+constexpr uint64_t kSlotWindowGraphBytes = 64ull << 20;
 
 /// Card `card`'s blocks: [begin, end). `first` is the cut's first block per card (model::SplitCut::first).
 struct BlockRange {

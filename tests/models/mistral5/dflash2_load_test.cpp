@@ -25,7 +25,9 @@ static Json entry(const std::string& text) {
 
 // The Mistral 5 drafter (the release's config.json): 5 layers, 24 heads of 128, 8 kv heads, head_dim 128, ff the
 // drafter's intermediate_size (the record's `ff`), conv groups of 16, 5 taps, window 2048 non-causal, selector rank
-// 256, top-k 16, theta 10000, eps 1e-5, mask token 999. The model is 3072 wide with 40 mixer sublayers.
+// 256, top-k 16, theta 10000, eps 1e-5, mask token 999. The model is 3072 wide with 40 mixer sublayers; the target
+// shape passes 41 (n_mixers + 1) because dflash2_target_ok checks x < n_layers - 1 and the ids index the mixers, so the
+// last mixer (id 39) is a valid target.
 static const char* kRecord =
     "{\"dflash2\": {\"section\": \"dflash2\", \"format\": \"tensors\","
     " \"layers\": 5, \"block\": 16, \"mask_token_id\": 999,"
@@ -37,10 +39,12 @@ static const char* kRecord =
 
 // A section holding every projection at the narrowest type the pack stores them in (dflash2_shapes_fit's bound)
 static constexpr uint64_t kSectionBytes = 512ull << 20;
+// The load's window rows (the model's kRows): any positive count serves the plan's lanes.
+static constexpr int kPlanWindowRows = 16;
 
 int main() {
     const Json meta = entry(kRecord);
-    const Dflash2TargetShape shape{3072, 40};
+    const Dflash2TargetShape shape{3072, 41};
     Dflash2Config c;
     std::string err;
     check(Dflash2Config::from_meta(meta, shape, kSectionBytes, c, err), "the record parses against the model's shape");
@@ -67,17 +71,31 @@ int main() {
     check(dflash2_mask_in_vocab(999, 1000) && !dflash2_mask_in_vocab(1000, 1000) && !dflash2_mask_in_vocab(-1, 1000),
           "the mask token is bounded by the target's vocabulary");
 
-    // the ids index the mixers, not the blocks: an id past the 40th mixer is outside the model, the same id inside
-    // the 72 blocks (which is why load_dflash2 passes the mixers, not block_count)
-    const Json wide = entry("{\"dflash2\": {\"layers\": 5, \"block\": 16, \"mask_token_id\": 999,"
-                            " \"target_layers\": [45], \"window\": 2048, \"causal\": false,"
-                            " \"heads\": 24, \"kv_heads\": 8, \"head_dim\": 128, \"ff\": 8192,"
-                            " \"rope_theta\": 10000.0, \"eps\": 1e-5,"
-                            " \"conv_group\": 16, \"rank\": 256, \"top_k\": 16, \"tensors\": {}}}");
+    // the ids index the mixers, not the blocks: an id past the 40th mixer (40) is outside the model, while the last
+    // mixer (39) is inside; the same id 45 is inside the 72 blocks (which is why load_dflash2 passes the mixers + 1,
+    // not block_count)
+    auto target_record = [](int id) {
+        return entry("{\"dflash2\": {\"layers\": 5, \"block\": 16, \"mask_token_id\": 999,"
+                     " \"target_layers\": [" + std::to_string(id) + "], \"window\": 2048, \"causal\": false,"
+                     " \"heads\": 24, \"kv_heads\": 8, \"head_dim\": 128, \"ff\": 8192,"
+                     " \"rope_theta\": 10000.0, \"eps\": 1e-5,"
+                     " \"conv_group\": 16, \"rank\": 256, \"top_k\": 16, \"tensors\": {}}}");
+    };
+    Dflash2Config cl, co;
+    check(Dflash2Config::from_meta(target_record(39), shape, kSectionBytes, cl, err),
+          "the last of the 40 mixers (id 39) is a valid target");
+    check(!Dflash2Config::from_meta(target_record(40), shape, kSectionBytes, co, err) && !err.empty(),
+          "id 40 past the 40 mixers is refused");
+    const Json wide = target_record(45);
     Dflash2Config cw;
     check(!Dflash2Config::from_meta(wide, shape, kSectionBytes, cw, err) && !err.empty(),
           "a target past the 40 mixers is outside the model");
     check(Dflash2Config::from_meta(wide, {3072, 72}, kSectionBytes, cw, err), "the same id is inside the 72 blocks");
+
+    // W3: a drafter that always supplies its own taps plans fewer bytes than one owning both lanes' tap buffers
+    const uint64_t taps_owned = Dflash2Drafter::plan_bytes(c, shape, 1, kPlanWindowRows, kSectionBytes, 0, true);
+    const uint64_t taps_none = Dflash2Drafter::plan_bytes(c, shape, 1, kPlanWindowRows, kSectionBytes, 0, false);
+    check(taps_none > 0 && taps_none < taps_owned, "plan_bytes without lane taps is smaller and positive");
 
     // a meta without the key takes no drafter path: the parse refuses and the config stays empty
     const Json plain = entry("{\"arch\": \"mistral5\"}");

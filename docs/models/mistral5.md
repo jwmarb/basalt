@@ -177,7 +177,9 @@ rate that falls with the length.
 `--gpu-mode peer` puts the experts' blocks of layers on up to five peer cards beside the main one; the speed tables below
 use one peer. `--gpu-mode split` divides the blocks of layers between two and six cards: card 0 keeps the embedding, head,
 MTP drafter and vision tower, each card holds its layers' weights, KV and DeltaProduct state and its own expert tier, and
-decode windows, batch windows and prompt chunks cross between cards through mapped page-locked memory. Peer mode is
+decode and batch windows cross between cards through mapped page-locked memory, while a prompt chunk copies each
+card's stream rows to the next card with a device copy (peer-to-peer between cards, a device copy on the same card) at
+every layer, and a split prompt pass reads one chunk per pass. Peer mode is
 unchanged; a start that asks for a seventh card is refused. A split's precision is unchanged, and no split performance
 measurements are published yet. A peer trades activations with the main card over PCIe on every token, so its link sets
 what it adds: the tables below have both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a

@@ -318,7 +318,7 @@ uint64_t fixed_state_bytes_for_card(const Geometry& g, bool mtp, bool card0, int
 }
 
 uint64_t slot_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers, int rows) {
-    return fixed_state_bytes_for_card(g, mtp, card0, gdp_layers, rows) + (64ull << 20);   // and its windows' graphs
+    return fixed_state_bytes_for_card(g, mtp, card0, gdp_layers, rows) + kSlotWindowGraphBytes;   // and its windows' graphs
 }
 uint64_t cell_bytes_for_card(const Geometry& g, KvFmt kv, bool mtp, int block_begin, int block_end) {
     uint64_t sum = 0;
@@ -385,7 +385,7 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
             const bool card0 = c == 0;
             uint64_t bytes = PromptPath::reserve_bytes(g, ctx) +
                              work_scratch_bytes(g, ctx, batch_rows, c, caches[(size_t) c], verify_rows, same) +
-                             (uint64_t) state_slots * session_fixed_bytes(g, mtp, card0, verify_rows) +
+                             (uint64_t) state_slots * (session_fixed_bytes(g, mtp, card0, verify_rows) + kSlotWindowGraphBytes) +
                              kSplitModuleRoom;
             if (card0) {
                 // The embedding is pinned host memory: the single-card plan prices it at 0, so card 0's fixed part

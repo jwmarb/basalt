@@ -73,7 +73,8 @@ public:
     void classify(core::ExpertTier& tier);
     /// Opens each used card's scratch and bounce for a chunk of `chunk_rows` rows, its budget from the card's free
     /// memory less the tier reserve and a 64 MiB module margin. A card whose query, scratch or pin fails is disabled
-    /// (its layers stage) rather than failing the read.
+    /// (its layers stage) rather than failing the read. A new read clears a prior sticky failure and retries (a
+    /// persistent device error fails it again).
     bool open(int chunk_rows, std::string& err);
     /// `open` with explicit per-card available budgets (a parity test drives this); OOM halves down the ladder and a card
     /// with no room for 64 rows is disabled.
@@ -90,6 +91,7 @@ public:
     void end(cudaStream_t main);
     /// Drains and frees the cards' scratch, keeping the streams, events and bounce for the next read.
     void free_all();
+    /// Whether a peer failure is latched; a new read (`open`) clears it and retries.
     bool failed(std::string& err) const;
 
     /// The active card holding `layer`'s prompt experts, or -1 (not classified, or its card disabled).

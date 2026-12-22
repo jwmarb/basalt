@@ -210,7 +210,7 @@ void* PromptBuffers::take(size_t bytes, bool& ok) {
     return base + left;
 }
 
-int PromptPath::n_layers() const { return m_.split() ? m_.tier_layers(card_) : m_.geo().n_moe; }
+int PromptPath::n_layers() const { return m_.split() ? m_.tier_block_layers(card_) : m_.geo().n_moe; }
 
 int PromptPath::pack_layer(int l) const { return m_.tier_expert_layer(card_, l); }
 

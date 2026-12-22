@@ -29,13 +29,14 @@ void dflash2_embed_rows(const int32_t* tokens, int64_t n_tok, float* out, void* 
 
 bool Mistral5Model::load_dflash2(int window_rows, int batch_window_rows, std::string& err) {
     const Geometry& g = pack_.geo;
-    // n_layers is the mixers, not the blocks: meta.dflash2's target_layers index the mixers (the converter counts
-    // them the same way) and dflash2_target_ok checks every id against it, x < n_layers - 1. The pack's block_count
-    // is every sublayer (72); the mixers are 40 of them.
+    // n_layers counts the mixers, not the blocks: meta.dflash2's target_layers index the mixers (the converter
+    // counts them the same way) and dflash2_target_ok checks every id against it, x < n_layers - 1. The pack's
+    // block_count is every sublayer (72); the mixers are 40 of them. Pass n_mixers + 1 so the last mixer
+    // (n_mixers - 1) is accepted and id n_mixers is refused.
     int n_mixers = 0;
     for (const Block& b : g.blocks)
         if (b.kind == Kind::Gdp || b.kind == Kind::Sdsa) ++n_mixers;
-    const core::Dflash2TargetShape shape{g.n_embd, n_mixers};
+    const core::Dflash2TargetShape shape{g.n_embd, n_mixers + 1};
 
     core::Dflash2Config c;
     if (!core::Dflash2Config::from_meta(pack_.file.meta(), shape, pack_.dflash2.bytes, c, err)) return false;
@@ -48,9 +49,10 @@ bool Mistral5Model::load_dflash2(int window_rows, int batch_window_rows, std::st
     const uint64_t bind = dflash2_active_ ? core::Dflash2Drafter::bind_bytes(c, core::FileRange{}, g.n_embd, sessions,
                                                                               false, g.n_vocab)
                                           : 0;
-    const uint64_t planned = core::Dflash2Drafter::plan_bytes(c, shape, sessions, window_rows, pack_.dflash2.bytes, 0) + bind;
+    const uint64_t planned = core::Dflash2Drafter::plan_bytes(c, shape, sessions, window_rows, pack_.dflash2.bytes, 0, false) + bind;
+    // This model never reads the drafter's own lane tap buffers: it always passes the session's taps as taps_override.
     if (!dflash2_.load(pack_.dflash2, core::FileRange{}, pack_.file.meta(), shape, sessions, window_rows, batch_window_rows,
-                       err))
+                       err, false, false))
         return false;
     basalt::log::info("basalt mistral5", "block drafter: %d layers, %.0f MiB of the section, %.0f MiB planned on the device",
                       c.layers, (double) pack_.dflash2.bytes / 1048576.0, (double) planned / 1048576.0);
