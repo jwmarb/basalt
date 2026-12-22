@@ -101,7 +101,8 @@ The dry run covers:
   layers, weights and cells.
 - Mistral 5 Nano: one card, peer with up to five cards (experts, a block of layers each), and split over up to six cards at the start's cut,
   each card's layers, weights, KV and DeltaProduct state and expert tier. In peer mode, a decode or batch window's pairs for the second cards go
-  from card to card, with no host step, when every second card can reach the main card in both directions; otherwise they go through the host. Prompt chunks and the drafter always use the host.
+  from card to card, with no host step, when every second card can reach the main card in both directions; otherwise they go through the host. Prompt chunks always use the host; with two or more peer cards, a layer whose experts all reside on one Blackwell peer computes its prompt expert products and their combine on that card (older peers stage their layers on the main card).
+  `--drafter dflash2` runs on one card only.
 - Inkling 2: one card (the experts that leave for RAM, as the start picks them); peer, those experts dealt to the second card;
   split at the start's cut, each card with every expert of its layers.
 - DeepSeek V4.1 Flash, Hy4-flash and ERNIE 5.5 Flash: one card, and peer with any number of peers. The expert tier's placement as

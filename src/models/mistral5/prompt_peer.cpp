@@ -29,7 +29,7 @@ constexpr int kLadderN = (int) (sizeof kLadder / sizeof kLadder[0]);
 uint64_t align16(uint64_t v) { return (v + 15) & ~15ull; }
 
 struct ScratchLayout {
-    uint64_t sort = 0, bounds = 0, blk = 0, tok = 0, dst = 0, exp = 0, ids = 0, rw = 0, xq_h = 0, xq_lat = 0;
+    uint64_t sort = 0, bounds = 0, blk = 0, tok = 0, dst = 0, ids = 0, rw = 0, xq_h = 0, xq_lat = 0;
     uint64_t out = 0, lat_in = 0, comb = 0, norm = 0, up_tab = 0, dn_tab = 0, total = 0;
 };
 
@@ -42,7 +42,6 @@ ScratchLayout scratch_layout(const Geometry& g, int block_rows) {
     l.blk = align16((uint64_t) (NE + 1) * 4);
     l.tok = align16((uint64_t) P * 4);
     l.dst = align16((uint64_t) P * 4);
-    l.exp = align16((uint64_t) P * 4);
     l.ids = align16((uint64_t) P * 4);
     l.rw = align16((uint64_t) P * 4);
     l.xq_h = align16((uint64_t) mx::act_bytes(P, F));
@@ -53,7 +52,7 @@ ScratchLayout scratch_layout(const Geometry& g, int block_rows) {
     l.norm = align16((uint64_t) LT * 4);
     l.up_tab = align16((uint64_t) L * (uint64_t) NE * 8);
     l.dn_tab = align16((uint64_t) L * (uint64_t) NE * 8);
-    l.total = l.sort + l.bounds + l.blk + l.tok + l.dst + l.exp + l.ids + l.rw + l.xq_h + l.xq_lat + l.out + l.lat_in +
+    l.total = l.sort + l.bounds + l.blk + l.tok + l.dst + l.ids + l.rw + l.xq_h + l.xq_lat + l.out + l.lat_in +
               l.comb + l.norm + l.up_tab + l.dn_tab;
     return l;
 }
@@ -73,7 +72,6 @@ cudaError_t scratch_alloc_raw(PeerScratch& s, const Geometry& g, int block_rows)
     s.blk_bytes = l.blk;
     s.tok_bytes = l.tok;
     s.dst_bytes = l.dst;
-    s.exp_bytes = l.exp;
     s.ids_bytes = l.ids;
     s.rw_bytes = l.rw;
     s.xq_h_bytes = l.xq_h;
@@ -96,7 +94,6 @@ cudaError_t scratch_alloc_raw(PeerScratch& s, const Geometry& g, int block_rows)
     s.blk = reinterpret_cast<int32_t*>(take(l.blk));
     s.tok = reinterpret_cast<int32_t*>(take(l.tok));
     s.dst = reinterpret_cast<int32_t*>(take(l.dst));
-    s.exp = reinterpret_cast<int32_t*>(take(l.exp));
     s.ids = reinterpret_cast<int32_t*>(take(l.ids));
     s.rw = reinterpret_cast<float*>(take(l.rw));
     s.xq_h = take(l.xq_h);
@@ -171,7 +168,6 @@ void peer_block_run(const Geometry& g, const PeerScratch& s, const unsigned long
     eb.bounds = s.bounds;
     eb.tok = s.tok;
     eb.dst = s.dst;
-    eb.exp = s.exp;
     eb.blk = s.blk;
     eb.xq_h = s.xq_h;
     expert_products(g, eb, up_tab, dn_tab, s.xq_lat, rows, ids, rows, (int64_t) rows * g.n_used, s.out, stream,

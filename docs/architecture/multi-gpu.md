@@ -208,7 +208,9 @@ Model-specific peer behaviour worth knowing when extending:
   weights, KV and DeltaProduct state and its own expert tier. A window launches its blocks directly per card (no graph
   capture yet), handing the fp32 residual streams across cards through mapped page-locked memory with per-card streams and
   events; a prompt chunk runs each card's prompt path in turn, the streams crossing card to card, and card 0 finishes the
-  norm and MTP history.
+  norm and MTP history. In peer mode with two or more peers, a layer whose experts all have homes on one Blackwell peer
+  runs its prompt expert products and latent combine there; older peers stage their layers on the main card. `--drafter
+  dflash2` is one card only.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.

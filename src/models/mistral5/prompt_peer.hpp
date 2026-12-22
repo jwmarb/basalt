@@ -29,11 +29,11 @@ struct PeerScratch {
     void* block = nullptr;
     uint64_t bytes = 0;
     int block_rows = 0;
-    uint64_t sort_bytes = 0, bounds_bytes = 0, blk_bytes = 0, tok_bytes = 0, dst_bytes = 0, exp_bytes = 0;
+    uint64_t sort_bytes = 0, bounds_bytes = 0, blk_bytes = 0, tok_bytes = 0, dst_bytes = 0;
     uint64_t ids_bytes = 0, rw_bytes = 0, xq_h_bytes = 0, xq_lat_bytes = 0, out_bytes = 0, lat_in_bytes = 0;
     uint64_t comb_bytes = 0, norm_bytes = 0, up_tab_bytes = 0, dn_tab_bytes = 0;
     void* sort_scr = nullptr;
-    int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr, *ids = nullptr;
+    int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *blk = nullptr, *ids = nullptr;
     float *rw = nullptr, *lat_norm = nullptr, *out = nullptr, *lat_in = nullptr, *comb = nullptr;
     void* xq_h = nullptr;
     void* xq_lat = nullptr;

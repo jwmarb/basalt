@@ -17,7 +17,6 @@ void run_main_sequence(const Geometry& g, const PeerScratch& sc, const DeviceBuf
     eb.bounds = sc.bounds;
     eb.tok = sc.tok;
     eb.dst = sc.dst;
-    eb.exp = sc.exp;
     eb.blk = sc.blk;
     eb.xq_h = sc.xq_h;
     mx::quantize_tokens(d.lat, rows, H, H, sc.xq_lat, st);
@@ -532,7 +531,6 @@ void small_baseline(const Geometry& g, const PeerScratch& sc, SmallDev& d, const
     eb.bounds = sc.bounds;
     eb.tok = sc.tok;
     eb.dst = sc.dst;
-    eb.exp = sc.exp;
     eb.blk = sc.blk;
     eb.xq_h = sc.xq_h;
     const unsigned long long* up = d.tables + ((size_t) layer * 2) * g.n_expert;

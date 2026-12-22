@@ -103,7 +103,7 @@ Geometry make_geometry() {
 }
 
 size_t field_sum(const PeerScratch& s) {
-    return (size_t) (s.sort_bytes + s.bounds_bytes + s.blk_bytes + s.tok_bytes + s.dst_bytes + s.exp_bytes + s.ids_bytes +
+    return (size_t) (s.sort_bytes + s.bounds_bytes + s.blk_bytes + s.tok_bytes + s.dst_bytes + s.ids_bytes +
                      s.rw_bytes + s.xq_h_bytes + s.xq_lat_bytes + s.out_bytes + s.lat_in_bytes + s.comb_bytes + s.norm_bytes +
                      s.up_tab_bytes + s.dn_tab_bytes);
 }
@@ -125,7 +125,7 @@ void test_ladder_and_fields(const Geometry& g) {
     expect(peer_scratch_alloc(s, g, 64, err), "scratch alloc 64");
     expect(s.bytes == peer_scratch_bytes(g, 64), "scratch bytes match peer_scratch_bytes");
     expect(field_sum(s) == s.bytes, "scratch bytes are the sum of its fields");
-    expect(s.block && s.sort_scr && s.bounds && s.blk && s.tok && s.dst && s.exp && s.ids && s.rw && s.xq_h && s.xq_lat &&
+    expect(s.block && s.sort_scr && s.bounds && s.blk && s.tok && s.dst && s.ids && s.rw && s.xq_h && s.xq_lat &&
                s.out && s.lat_in && s.comb && s.lat_norm && s.up_tab && s.dn_tab,
            "scratch fields are set");
     peer_scratch_free(s);
